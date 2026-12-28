@@ -720,6 +720,7 @@ def allocated_payments(db: Session, target_type: str, target_id: uuid.UUID) -> l
             "method": p.method,
             "provider": p.provider,
             "allocated": amount,
+            "receipt_available": bool(p.receipt_file_id),
             "paid_at": p.paid_at,
             "created_at": p.created_at,
         }

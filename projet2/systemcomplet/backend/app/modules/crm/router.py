@@ -1044,8 +1044,15 @@ def update_quote(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     quote = _get_quote(db, quote_id)
-    if quote.status not in ("draft", "signed"):
-        raise BusinessRuleError("Ce devis a déjà été diffusé. Créez une révision.", code="QUOTE_LOCKED")
+    from app.modules.billing.models import ClientInvoice
+
+    db.refresh(quote, with_for_update=True)
+    if quote.status not in ("draft", "signed") or db.scalar(
+        select(ClientInvoice.id).where(
+            ClientInvoice.quote_id == quote.id, ClientInvoice.status != "cancelled", ClientInvoice.deleted_at.is_(None)
+        )
+    ):
+        raise BusinessRuleError("Ce devis est déjà diffusé ou facturé. Créez une révision.", code="QUOTE_LOCKED")
     was_signed = quote.status == "signed"
     for key, value in data.model_dump(exclude={"lines"}).items():
         setattr(quote, key, value)

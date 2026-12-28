@@ -30,6 +30,8 @@ from app.core.utils import utcnow
 class ClientInvoice(UUIDPk, Timestamps, SoftDelete, Base):
     __tablename__ = "client_invoices"
 
+    quote_id: Mapped[uuid.UUID | None] = fk("quotes.id", ondelete="RESTRICT")
+
     number: Mapped[str] = str_col(40, nullable=False, unique=True)
     project_id: Mapped[uuid.UUID | None] = fk("projects.id")
     organization_id: Mapped[uuid.UUID | None] = fk("organizations.id")

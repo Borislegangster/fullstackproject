@@ -91,6 +91,7 @@ class Settings(BaseSettings):
     PUBLIC_MEDIA_DIR: str = "./storage/public_media"
     PRIVATE_STORAGE_BACKEND: Literal["local", "s3"] = "local"
     SIGNATURE_LOCAL_FALLBACK: bool = False
+    PRIVATE_LOCAL_FALLBACK: bool = False
     PRIVATE_STORAGE_DIR: str = "./storage/private"
     BACKUP_DIR: str = "./storage/backups"
     BACKUP_RETENTION_DAYS: int = 30

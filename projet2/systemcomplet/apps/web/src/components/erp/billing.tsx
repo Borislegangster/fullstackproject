@@ -11,6 +11,7 @@ import { DisputeCreate, SubcontractorInvoices } from "@/components/erp/subcontra
 import { RefSelect } from "@/components/forms/ref-select";
 import { SchemaForm, type FieldConfig } from "@/components/forms/schema-form";
 import { Checkbox, Field, FileDrop, Input, Select } from "@/components/ui/form";
+import { PreviewButton } from "@/components/ui/file-preview";
 import { Modal, Tabs } from "@/components/ui/overlay";
 import { Alert, Badge, Button, Card, CardHeader, DescriptionList, PageTitle, Skeleton, Stat, StatusBadge } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
@@ -50,6 +51,7 @@ function PaymentsMini({ payments }: { payments?: Row[] }) {
             <CellLink href={`/erp/finances/paiements/${p.id}`}>{p.number}</CellLink> · {optionLabel(p.method)} · {p.paid_at ? date(p.paid_at) : "non exécuté"}
           </span>
           <span className="flex items-center gap-2">
+            {p.receipt_available ? <PreviewButton label="Reçu PDF" source={{ url: apiUrl(`/payments/${p.id}/receipt`), name: `Reçu ${p.number}.pdf`, mime: "application/pdf" }} /> : null}
             <span className="tabular-nums">{money(p.allocated)}</span>
             <StatusBadge status={p.status} />
           </span>
@@ -104,11 +106,47 @@ function usePayLink() {
 
 export function ClientInvoicesList({ projectId }: { projectId?: string }) {
   const payLink = usePayLink();
+  const { can } = useAuth();
+  const toast = useToast();
+  const [fromQuote, setFromQuote] = useState(false);
+  const [quoteId, setQuoteId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [revision, refresh] = useState(0);
+  async function createFromQuote() {
+    if (!quoteId || busy) return;
+    setBusy(true);
+    try {
+      const invoice = await api<Row>(`/client-invoices/from-quote/${quoteId}`, { method: "POST" });
+      setFromQuote(false);
+      setQuoteId(null);
+      refresh((n) => n + 1);
+      toast.success(`Facture ${invoice.number} créée`, "Validez la proforma avant de saisir le premier encaissement.");
+    } catch (error) {
+      toast.error("Facturation impossible", errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <ResourceView
+      key={revision}
       embedded
       config={{
         title: "Factures clients",
+        toolbar: !projectId && can("billing:write") && can("crm:read") ? (
+          <>
+            <Button variant="secondary" onClick={() => setFromQuote(true)}>Facturer un devis</Button>
+            <Modal open={fromQuote} onClose={() => { if (!busy) { setFromQuote(false); setQuoteId(null); } }} title="Facturer un devis CRM">
+              <div className="space-y-4">
+                <Field label="Devis signé, envoyé ou accepté">
+                  <RefSelect source={{ path: "/crm/quotes", paginated: true, searchable: true, label: (q) => `${q.number} rév. ${q.revision} · ${q.title} · ${money(q.total, q.currency)} · ${optionLabel(q.status)}` }} value={quoteId} onChange={setQuoteId} />
+                </Field>
+                <p className="text-sm text-muted">Une facture reprend le montant total du devis. Enregistrez chaque avance ou échéance sur cette facture. Après approbation, son reçu indique le cumul et le reste à payer.</p>
+                <Button loading={busy} disabled={!quoteId || busy} onClick={() => void createFromQuote()}>Créer la proforma</Button>
+              </div>
+            </Modal>
+          </>
+        ) : undefined,
         subtitle: "Proforma (brouillon) → validation par une autre personne (facture définitive, PDF et QR) → envoi → règlement → facture d'avoir éventuelle.",
         path: "/client-invoices",
         query: { project_id: projectId },
@@ -153,9 +191,12 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
               ]}
             />
             {r.pdf_file_id || r.status === "draft" ? (
+              <div className="flex flex-wrap items-center gap-2">
+              <PreviewButton source={{ url: apiUrl(`/client-invoices/${r.id}/pdf`), name: `${r.number}.pdf`, mime: "application/pdf" }} />
               <a href={apiUrl(`/client-invoices/${r.id}/pdf`)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm text-brand-600 hover:underline">
                 <Download className="h-4 w-4" /> {r.status === "draft" ? "Facture proforma (PDF)" : "Facture définitive (PDF)"}
               </a>
+              </div>
             ) : null}
             <div className="overflow-x-auto">
             <table className="min-w-full text-sm">
@@ -215,7 +256,7 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
             key: "edit",
             label: "Modifier le brouillon",
             endpoint: "PATCH /client-invoices/{invoice_id}",
-            when: (r) => r.status === "draft",
+            when: (r) => r.status === "draft" && !r.quote_id,
             perms: ["billing:write"],
             initial: (r) => ({
               title: r.title,

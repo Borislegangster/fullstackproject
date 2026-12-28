@@ -65,8 +65,9 @@ services:
 
   api:
     <<: *api-image
-    environment:
+    environment: &private-storage
       # Volume privé persistant partagé avec le worker.
+      PRIVATE_LOCAL_FALLBACK: "${PRIVATE_LOCAL_FALLBACK:-true}"
       SIGNATURE_LOCAL_FALLBACK: "${SIGNATURE_LOCAL_FALLBACK:-true}"
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -79,6 +80,7 @@ services:
 
   worker:
     <<: *api-image
+    environment: *private-storage
     command: ["python", "-m", "app.workers.main"]
     healthcheck:
       disable: true

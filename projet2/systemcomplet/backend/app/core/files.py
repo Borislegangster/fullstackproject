@@ -393,7 +393,7 @@ def store_private(
     except ClientError as exc:
         if storage.name != "s3" or exc.response.get("Error", {}).get("Code") != "InvalidAccessKeyId":
             raise
-        if not (signature_artifact and settings.SIGNATURE_LOCAL_FALLBACK):
+        if not (settings.SIGNATURE_LOCAL_FALLBACK if signature_artifact else settings.PRIVATE_LOCAL_FALLBACK):
             raise ServiceUnavailable(
                 "Stockage privé indisponible. Contactez l’administrateur.", code="STORAGE_UNAVAILABLE"
             ) from exc
@@ -407,9 +407,9 @@ def store_private(
             storage.put(key, payload, "application/octet-stream")
         except OSError as local_error:
             raise ServiceUnavailable(
-                "Signature non enregistrée. Stockage privé indisponible.", code="STORAGE_UNAVAILABLE"
+                "Enregistrement impossible. Stockage privé indisponible.", code="STORAGE_UNAVAILABLE"
             ) from local_error
-        log.error("signature_local_fallback", extra={"file_id": str(file_id), "reason": "InvalidAccessKeyId"})
+        log.error("private_local_fallback", extra={"file_id": str(file_id), "reason": "InvalidAccessKeyId"})
     meta = (
         extract_image_meta(upload.data) if upload.mime.startswith("image/") and upload.mime != "image/svg+xml" else {}
     )

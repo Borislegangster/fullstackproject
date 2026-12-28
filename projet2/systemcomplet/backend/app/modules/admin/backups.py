@@ -103,7 +103,7 @@ def _zip_files(workdir: Path) -> Path:
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for label, root in (("private", settings.PRIVATE_STORAGE_DIR), ("public", settings.PUBLIC_MEDIA_DIR)):
             base = Path(root)
-            # Les signatures de secours restent locales, même après réparation de S3.
+            # Les pièces de secours restent locales, même après réparation de S3.
             source = (
                 base / SIGNATURE_RECOVERY_DIR
                 if settings.PRIVATE_STORAGE_BACKEND == "s3" and label == "private"
