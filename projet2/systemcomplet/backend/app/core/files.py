@@ -16,14 +16,15 @@ from pathlib import PurePath
 from typing import Any
 
 import filetype
+from botocore.exceptions import ClientError
 from defusedxml import ElementTree as SafeET
 from PIL import ExifTags, Image, ImageOps, features
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.errors import AppError
+from app.core.errors import AppError, ServiceUnavailable
 from app.core.security import keyring
-from app.core.storage import private_storage
+from app.core.storage import SIGNATURE_RECOVERY_DIR, LocalStorage, private_storage, storage_for
 from app.core.utils import utcnow
 from app.modules.system.models import StoredFile
 
@@ -377,6 +378,7 @@ def store_private(
     classification: str = "internal",
     uploaded_by_id: uuid.UUID | None = None,
     encrypt: bool | None = None,
+    signature_artifact: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> StoredFile:
     """Enregistre un fichier privé ; les fichiers « très sensibles » sont chiffrés AES-256-GCM."""
@@ -385,13 +387,35 @@ def store_private(
     now = utcnow()
     key = f"{purpose}/{now:%Y/%m}/{file_id.hex}{upload.extension}"
     payload = keyring().encrypt_bytes_raw(upload.data) if do_encrypt else upload.data
-    private_storage().put(key, payload, upload.mime)
+    storage = private_storage()
+    try:
+        storage.put(key, payload, upload.mime)
+    except ClientError as exc:
+        if storage.name != "s3" or exc.response.get("Error", {}).get("Code") != "InvalidAccessKeyId":
+            raise
+        if not (signature_artifact and settings.SIGNATURE_LOCAL_FALLBACK):
+            raise ServiceUnavailable(
+                "Stockage privé indisponible. Contactez l’administrateur.", code="STORAGE_UNAVAILABLE"
+            ) from exc
+        # Ne pas modifier le stockage global, même pour les autres requêtes en cours.
+        key = f"{SIGNATURE_RECOVERY_DIR}/{key}"
+        if not do_encrypt:
+            payload = keyring().encrypt_bytes_raw(upload.data)
+            do_encrypt = True
+        try:
+            storage = LocalStorage(settings.PRIVATE_STORAGE_DIR)
+            storage.put(key, payload, "application/octet-stream")
+        except OSError as local_error:
+            raise ServiceUnavailable(
+                "Signature non enregistrée. Stockage privé indisponible.", code="STORAGE_UNAVAILABLE"
+            ) from local_error
+        log.error("signature_local_fallback", extra={"file_id": str(file_id), "reason": "InvalidAccessKeyId"})
     meta = (
         extract_image_meta(upload.data) if upload.mime.startswith("image/") and upload.mime != "image/svg+xml" else {}
     )
     stored = StoredFile(
         id=file_id,
-        backend=private_storage().name,
+        backend=storage.name,
         storage_key=key,
         original_name=upload.filename,
         mime_type=upload.mime,
@@ -421,6 +445,7 @@ def store_generated(
     purpose: str,
     classification: str = "internal",
     uploaded_by_id: uuid.UUID | None = None,
+    signature_artifact: bool = False,
 ) -> StoredFile:
     upload = ValidatedUpload(
         filename=safe_filename(filename),
@@ -430,9 +455,16 @@ def store_generated(
         extension=PurePath(filename).suffix.lower(),
         data=data,
     )
-    return store_private(db, upload, purpose=purpose, classification=classification, uploaded_by_id=uploaded_by_id)
+    return store_private(
+        db,
+        upload,
+        purpose=purpose,
+        classification=classification,
+        uploaded_by_id=uploaded_by_id,
+        signature_artifact=signature_artifact,
+    )
 
 
 def read_private(stored: StoredFile) -> bytes:
-    data = private_storage().get(stored.storage_key)
+    data = storage_for(stored.backend).get(stored.storage_key)
     return keyring().decrypt_bytes_raw(data) if stored.encrypted else data

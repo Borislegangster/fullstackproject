@@ -38,6 +38,7 @@ function PdfPageView({ doc, index, width, ratio, root }: { doc: PdfDocument; ind
   const holder = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [visible, setVisible] = useState(index <= 2);
+  const [failed, setFailed] = useState(false);
   const [pageRatio, setPageRatio] = useState(ratio);
 
   useEffect(() => {
@@ -53,6 +54,7 @@ function PdfPageView({ doc, index, width, ratio, root }: { doc: PdfDocument; ind
 
   useEffect(() => {
     if (!visible || width <= 0) return;
+    setFailed(false);
     let cancelled = false;
     let task: { promise: Promise<void>; cancel: () => void } | null = null;
     (async () => {
@@ -69,11 +71,11 @@ function PdfPageView({ doc, index, width, ratio, root }: { doc: PdfDocument; ind
         el.width = Math.floor(viewport.width);
         el.height = Math.floor(viewport.height);
         const context = el.getContext("2d");
-        if (!context) return;
+        if (!context) throw new Error("Canvas indisponible");
         task = page.render({ canvasContext: context, viewport });
         await task.promise;
       } catch {
-        /* rendu annulé (défilement, zoom) ou page illisible : la page reste blanche */
+        if (!cancelled) setFailed(true);
       }
     })();
     return () => {
@@ -83,13 +85,18 @@ function PdfPageView({ doc, index, width, ratio, root }: { doc: PdfDocument; ind
   }, [doc, index, width, visible]);
 
   return (
-    <div ref={holder} className="mx-auto bg-white shadow-md ring-1 ring-black/5" style={{ width, height: Math.round(width * pageRatio) }} aria-label={`Page ${index}`}>
+    <div ref={holder} className="relative mx-auto bg-white shadow-md ring-1 ring-black/5" style={{ width, height: Math.round(width * pageRatio) }} aria-label={`Page ${index}`}>
       {visible ? <canvas ref={canvas} className="block h-full w-full" /> : null}
+      {failed ? (
+        <p role="alert" className="absolute inset-0 grid place-items-center p-4 text-center text-sm text-muted">
+          Impossible d’afficher la page {index}. Téléchargez le PDF pour la consulter.
+        </p>
+      ) : null}
     </div>
   );
 }
 
-export function PdfViewer({ url, name, downloadUrl, fallbackAction }: { url: string; name: string; downloadUrl?: string; fallbackAction?: ReactNode }) {
+export function PdfViewer({ file, name, downloadUrl, fallbackAction }: { file: Blob; name: string; downloadUrl: string; fallbackAction?: ReactNode }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [doc, setDoc] = useState<PdfDocument | null>(null);
   const [ratio, setRatio] = useState(1.414);
@@ -101,17 +108,14 @@ export function PdfViewer({ url, name, downloadUrl, fallbackAction }: { url: str
   useEffect(() => {
     let cancelled = false;
     let loaded: PdfDocument | null = null;
-    // Aperçu fermé pendant le chargement : le téléchargement est interrompu (données mobiles, mémoire).
-    const controller = new AbortController();
     setDoc(null);
     setError(null);
     setZoom(1);
     setCurrent(1);
     (async () => {
       try {
-        const [lib, response] = await Promise.all([loadPdfjs(), fetch(url, { credentials: "include", signal: controller.signal, headers: { "X-Client-App": "web" } })]);
-        if (!response.ok) throw new Error(response.status === 403 ? "Accès refusé à ce document." : "Document indisponible.");
-        const data = new Uint8Array(await response.arrayBuffer());
+        const [lib, buffer] = await Promise.all([loadPdfjs(), file.arrayBuffer()]);
+        const data = new Uint8Array(buffer);
         if (cancelled) return;
         const pdf: PdfDocument = await lib.getDocument({ data, cMapUrl: `${ASSETS}/cmaps/`, cMapPacked: true, standardFontDataUrl: `${ASSETS}/standard_fonts/` }).promise;
         loaded = pdf;
@@ -125,16 +129,15 @@ export function PdfViewer({ url, name, downloadUrl, fallbackAction }: { url: str
         setDoc(pdf);
       } catch (err: any) {
         if (cancelled) return;
-        const label = err?.name === "PasswordException" ? "Ce PDF est protégé par un mot de passe : téléchargez-le pour l'ouvrir." : err?.name === "InvalidPDFException" ? "Fichier PDF illisible ou endommagé." : err instanceof Error && /Accès|indisponible/.test(err.message) ? err.message : "Aperçu du PDF impossible sur cet appareil : téléchargez le fichier.";
+        const label = err?.name === "PasswordException" ? "Ce PDF est protégé par un mot de passe : téléchargez-le pour l'ouvrir." : err?.name === "InvalidPDFException" ? "Fichier PDF illisible ou endommagé." : "Aperçu du PDF impossible sur cet appareil : téléchargez le fichier.";
         setError(label);
       }
     })();
     return () => {
       cancelled = true;
-      controller.abort();
       void loaded?.destroy();
     };
-  }, [url]);
+  }, [file]);
 
   // Largeur disponible (rotation du téléphone, redimensionnement) : pages ajustées à la largeur.
   useEffect(() => {
@@ -173,7 +176,7 @@ export function PdfViewer({ url, name, downloadUrl, fallbackAction }: { url: str
             {fallbackAction !== undefined ? (
               fallbackAction
             ) : (
-              <a href={downloadUrl ?? url} download={name} className="btn-brand !py-2.5 text-sm">
+              <a href={downloadUrl} download={name} className="btn-brand !py-2.5 text-sm">
                 <Download className="h-4 w-4" /> Télécharger
               </a>
             )}

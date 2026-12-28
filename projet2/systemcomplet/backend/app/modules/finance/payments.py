@@ -806,7 +806,7 @@ def _counterparty_lines(db: Session, payment: Payment) -> list[str]:
     return lines or [f"<b>{payment.counterparty_label or '—'}</b>"]
 
 
-def _receipt(db: Session, payment: Payment, data: bytes | None = None) -> None:
+def _receipt(db: Session, payment: Payment, data: bytes | None = None, *, signed: bool = False) -> None:
     """Reçu (encaissement) ou avis de paiement (décaissement) : PDF scellé conservé avec le paiement."""
     from app.core.files import store_generated
 
@@ -815,6 +815,7 @@ def _receipt(db: Session, payment: Payment, data: bytes | None = None) -> None:
         data if data is not None else receipt_bytes(db, payment),
         filename=f"recu-{payment.number}.pdf",
         mime="application/pdf",
+        signature_artifact=signed,
         purpose="receipts",
         classification="confidential",
     )

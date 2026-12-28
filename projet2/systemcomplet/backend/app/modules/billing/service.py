@@ -170,7 +170,7 @@ def invoice_bytes(db: Session, invoice: ClientInvoice) -> bytes:
     )
 
 
-def invoice_pdf(db: Session, invoice: ClientInvoice, data: bytes | None = None) -> None:
+def invoice_pdf(db: Session, invoice: ClientInvoice, data: bytes | None = None, *, signed: bool = False) -> None:
     """PDF de la facture définitive (rendu à la validation, de nouveau à l'annulation avec le tampon « ANNULÉE » et
     après chaque signature)."""
     from app.core.files import store_generated
@@ -180,6 +180,7 @@ def invoice_pdf(db: Session, invoice: ClientInvoice, data: bytes | None = None) 
         data if data is not None else invoice_bytes(db, invoice),
         filename=f"{invoice.number}.pdf",
         mime="application/pdf",
+        signature_artifact=signed,
         purpose="invoices",
         classification="confidential",
     )
@@ -208,7 +209,7 @@ def proforma_pdf(db: Session, invoice: ClientInvoice) -> bytes:
     )
 
 
-def credit_note_pdf(db: Session, note: CreditNote, data: bytes | None = None) -> None:
+def credit_note_pdf(db: Session, note: CreditNote, data: bytes | None = None, *, signed: bool = False) -> None:
     """Facture d'avoir (note de crédit) d'une facture client : PDF scellé, conservé avec l'avoir."""
     from app.core.files import store_generated
 
@@ -220,6 +221,7 @@ def credit_note_pdf(db: Session, note: CreditNote, data: bytes | None = None) ->
         data,
         filename=f"avoir-{note.number}.pdf",
         mime="application/pdf",
+        signature_artifact=signed,
         purpose="invoices",
         classification="confidential",
     )

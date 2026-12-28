@@ -8,7 +8,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol
 
+from botocore.exceptions import ClientError
+from botocore.response import StreamingBody
+
 from app.core.config import settings
+from app.core.errors import ServiceUnavailable
 
 
 class StorageBackend(Protocol):
@@ -94,12 +98,22 @@ class S3Storage:
             Bucket=self.bucket, Key=key, Body=data, ContentType=content_type or "application/octet-stream", **extra
         )
 
+    def _body(self, key: str) -> StreamingBody:
+        try:
+            return self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "InvalidAccessKeyId":
+                raise
+            raise ServiceUnavailable(
+                "Stockage privé indisponible. Contactez l’administrateur.", code="STORAGE_UNAVAILABLE"
+            ) from exc
+
     def get(self, key: str) -> bytes:
-        return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+        return self._body(key).read()
 
     def stream(self, key: str, chunk_size: int = 1024 * 256) -> Iterator[bytes]:
-        body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
-        yield from body.iter_chunks(chunk_size)
+        # Ouvrir avant l'envoi du statut 200 pour pouvoir signaler un refus de S3.
+        return self._body(key).iter_chunks(chunk_size)
 
     def delete(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=key)
@@ -113,6 +127,20 @@ class S3Storage:
 
     def size(self, key: str) -> int:
         return int(self.client.head_object(Bucket=self.bucket, Key=key)["ContentLength"])
+
+
+SIGNATURE_RECOVERY_DIR = "signature-recovery"
+
+
+def storage_for(backend: str) -> StorageBackend:
+    """Utiliser le support enregistré pour ce fichier, même après rétablissement de S3."""
+    if backend == settings.PRIVATE_STORAGE_BACKEND:
+        return private_storage()
+    if backend == "local":
+        return LocalStorage(settings.PRIVATE_STORAGE_DIR)
+    if backend == "s3":
+        return S3Storage()
+    raise ValueError("Support de stockage privé inconnu")
 
 
 _private: StorageBackend | None = None

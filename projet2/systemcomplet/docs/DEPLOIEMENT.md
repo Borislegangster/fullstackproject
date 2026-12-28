@@ -150,6 +150,28 @@ version précédente (`GLOBUS_VERSION` dans `infra/env/compose.env`).
 - Restauration en place : uniquement sous accès d'urgence (break-glass : code MFA + justification, alerte aux
   administrateurs, journal d'audit critique), précédée d'une sauvegarde automatique « pré-destructive ».
 
+### Incident S3 pendant la signature d'un document
+
+Si S3 refuse la clé avec `InvalidAccessKeyId`, la pile Compose mono-serveur autorise l'API à enregistrer
+le tracé et les PDF réédités lors de la signature sur le volume privé persistant partagé avec le worker.
+Chaque fichier de secours est chiffré avec la clé maître et référencé par son support réel dans `stored_files`.
+L'API journalise `signature_local_fallback`. Les règles de signature, le consentement et le contrôle du code
+restent identiques. Un refus de permission (`AccessDenied`) n'active pas ce mécanisme.
+
+- Pour désactiver les nouvelles écritures de secours, définir `SIGNATURE_LOCAL_FALLBACK=false` dans
+  `infra/env/compose.env` et recréer l'API. Hors Compose, le secours est désactivé par défaut.
+- Vérifier l'accès de l'utilisateur IAM dédié au bucket. Si la clé est invalide, renseigner l'identifiant actif
+  dans `S3_ACCESS_KEY_ID` de `infra/env/api.env` et saisir le secret associé via
+  `./infra/scripts/set-secret.sh S3_SECRET_ACCESS_KEY`. Ne jamais placer ces valeurs dans le dépôt.
+  Recréer les conteneurs API et worker avec la configuration actualisée pour renouveler leurs clients S3.
+- Contrôler l'ouverture d'un ancien document privé et la signature d'un devis de test. Déclencher ensuite
+  une sauvegarde complète et vérifier son intégrité ainsi que la réussite de la copie distante.
+  Les fichiers déjà sur S3 et les copies distantes restent tributaires du rétablissement de la clé.
+- Les fichiers de secours restent dans `/data/private/signature-recovery/` après rétablissement de S3.
+  Les sauvegardes complètes les incluent dans `files.zip` sous `private/signature-recovery/`.
+  Conserver ce volume et la clé maître. En cas de restauration de la base sur un autre serveur, restaurer
+  aussi ce répertoire. Une version antérieure sans lecture par support ne saura pas relire ces fichiers.
+
 ## 6. Supervision
 
 - Sondes : `https://<domaine>/health/live` (processus), `/health/ready` (base, Redis, stockage).

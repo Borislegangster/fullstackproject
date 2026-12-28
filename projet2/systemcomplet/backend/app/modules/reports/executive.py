@@ -357,7 +357,7 @@ def generate(
     return report
 
 
-def _pdf(db: Session, report: ExecutiveReport, data: bytes | None = None) -> Any:
+def _pdf(db: Session, report: ExecutiveReport, data: bytes | None = None, *, signed: bool = False) -> Any:
     from app.core.files import store_generated
 
     return store_generated(
@@ -365,6 +365,7 @@ def _pdf(db: Session, report: ExecutiveReport, data: bytes | None = None) -> Any
         data if data is not None else report_bytes(db, report),
         filename=f"{report.number}.pdf",
         mime="application/pdf",
+        signature_artifact=signed,
         purpose="executive_reports",
         classification="confidential",
     )
