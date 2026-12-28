@@ -127,7 +127,7 @@ def daily_reminders(db: Session) -> dict[str, Any]:
 
 def retention_purge(db: Session) -> dict[str, Any]:
     """Purge contrôlée (suppression logique / données techniques expirées) — jamais de données métier."""
-    from app.core.storage import private_storage
+    from app.core.storage import storage_for
     from app.modules.analytics.models import AnalyticsEvent
     from app.modules.communications.models import Call
     from app.modules.identity.models import UserSession, UserToken
@@ -153,7 +153,7 @@ def retention_purge(db: Session) -> dict[str, Any]:
         stored = db.get(StoredFile, call.recording_file_id)
         if stored is not None:
             try:
-                private_storage().delete(stored.storage_key)
+                storage_for(stored.backend).delete(stored.storage_key)
             except Exception:  # noqa: BLE001
                 log.warning("recording_delete_failed")
             stored.deleted_at = now

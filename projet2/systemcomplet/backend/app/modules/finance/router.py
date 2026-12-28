@@ -853,7 +853,11 @@ def payment_receipt(
     if access.p.is_client:
         access.require_project(payment.project_id)
     else:
-        access.require("finance:read")
+        if payment.direction == "in" and access.p.has_any("billing:read"):
+            if payment.project_id:
+                access.require_project(payment.project_id)
+        else:
+            access.require("finance:read")
     return file_response(db.get(StoredFile, payment.receipt_file_id))
 
 

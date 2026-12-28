@@ -394,6 +394,7 @@ def approve_offline_receipt(db: Session, payment: Payment, *, principal: Any) ->
     )
     for allocation in payment.allocations:
         obj = _target(db, allocation.target_type, allocation.target_id)
+        db.refresh(obj, with_for_update=True)
         if obj.status in ("cancelled", "credited"):
             raise BusinessRuleError("Pièce annulée depuis la saisie : refusez l'encaissement", code="NOT_RECEIVABLE")
         remaining = outstanding(obj)
@@ -708,8 +709,24 @@ def _allocate(db: Session, payment: Payment) -> None:
 
     for allocation in payment.allocations:
         obj = _target(db, allocation.target_type, allocation.target_id)
+        if isinstance(obj, ClientInvoice | FundsCall):
+            db.refresh(obj, with_for_update=True)
         obj.amount_paid = money(Decimal(obj.amount_paid or 0) + Decimal(allocation.amount))
         remaining = outstanding(obj)
+        if payment.direction == "in" and isinstance(obj, ClientInvoice | FundsCall) and len(payment.allocations) == 1:
+            # Figer la situation du jour, y compris pour la réédition signée du reçu.
+            balance = {
+                "total": str(obj.total if isinstance(obj, ClientInvoice) else obj.amount),
+                "paid": str(obj.amount_paid),
+                "credited": str(getattr(obj, "amount_credited", 0) or 0),
+                "due": str(remaining),
+            }
+            if isinstance(obj, ClientInvoice) and obj.quote_id:
+                from app.modules.crm.models import Quote
+
+                quote = db.get(Quote, obj.quote_id)
+                balance["quote"] = f"{quote.number} (rév. {quote.revision})"
+            payment.receipt_balance = balance
         if isinstance(obj, FundsCall):
             obj.status = "paid" if remaining <= 0 else "partially_paid"
             from app.modules.escrow.service import on_funds_call_payment
@@ -841,6 +858,19 @@ def receipt_bytes(db: Session, payment: Payment) -> bytes:
         meta.append(("Date de valeur", fmt_date(payment.value_date)))
     if project is not None:
         meta.append(("Projet", project_label(project)))
+    totals = [("Total réglé", fmt_money(payment.amount, payment.currency))]
+    if incoming and (balance := payment.receipt_balance):
+        if balance.get("quote"):
+            meta.append(("Devis", balance["quote"]))
+        meta.append(("Situation", "Soldé" if Decimal(balance["due"]) == 0 else "Versement partiel"))
+        totals = [
+            ("Montant TTC", fmt_money(Decimal(balance["total"]), payment.currency)),
+            ("Versement reçu", fmt_money(payment.amount, payment.currency)),
+            ("Cumul des paiements", fmt_money(Decimal(balance["paid"]), payment.currency)),
+        ]
+        if Decimal(balance["credited"]):
+            totals.append(("Avoirs", fmt_money(Decimal(balance["credited"]), payment.currency)))
+        totals.append(("Reste à payer", fmt_money(Decimal(balance["due"]), payment.currency)))
     party = ("Reçu de" if incoming else "Bénéficiaire", _counterparty_lines(db, payment))
     doc = PdfDocument(
         title="REÇU DE PAIEMENT" if incoming else "AVIS DE PAIEMENT",
@@ -851,7 +881,7 @@ def receipt_bytes(db: Session, payment: Payment) -> bytes:
         columns=["Pièce réglée", "Montant"],
         rows=[[_allocation_text(db, a), fmt_money(a.amount, payment.currency)] for a in payment.allocations],
         col_widths=[130 * 2.83465, 50 * 2.83465],
-        totals=[("Total réglé", fmt_money(payment.amount, payment.currency))],
+        totals=totals,
         amount_words=amount_in_words(payment.amount, payment.currency),
         amount_words_label="Reçu la somme de" if incoming else "Payé la somme de",
         signature_blocks=["Pour GLOBUS ENGINEERING — le Service financier"],

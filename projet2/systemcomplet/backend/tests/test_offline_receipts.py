@@ -177,3 +177,70 @@ def test_admin_invoices_and_approves_own_offline_receipt(client: Any, db: Any) -
         for e in db.execute(select(AuditEvent).where(AuditEvent.action == "ADMIN_SELF_APPROVAL")).scalars()
     }
     assert {invoice["id"], receipt.json()["id"]} <= traced
+
+
+def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monkeypatch: Any) -> None:
+    from unittest.mock import Mock
+
+    from botocore.exceptions import ClientError
+
+    from app.core import storage
+    from app.core.config import settings
+    from tests.test_signatures import _client_org, _pdf_text, _sign
+
+    _, headers = as_role(client, db, "ADMIN")
+    org, contact = _client_org(db)
+    s3 = Mock(spec=storage.S3Storage)
+    s3.name = "s3"
+    s3.put.side_effect = ClientError({"Error": {"Code": "InvalidAccessKeyId"}}, "PutObject")
+    monkeypatch.setattr(storage, "_private", s3)
+    monkeypatch.setattr(settings, "PRIVATE_STORAGE_BACKEND", "s3")
+    monkeypatch.setattr(settings, "SIGNATURE_LOCAL_FALLBACK", True)
+    monkeypatch.setattr(settings, "PRIVATE_LOCAL_FALLBACK", True)
+    data = {
+        "organization_id": str(org.id),
+        "contact_id": str(contact.id),
+        "title": "Fondations",
+        "nature": "travaux",
+        "tax_rate": 0,
+        "lines": [{"designation": "Fondations", "unit": "u", "quantity": 1, "unit_price": 20000000}],
+    }
+    q = client.post(f"{API}/crm/quotes", headers=headers, json=data).json()
+    path = f"{API}/client-invoices/from-quote/{q['id']}"
+    assert client.post(path, headers=headers).status_code == 422
+    assert _sign(client, headers, "quote", q["id"], "company").status_code == 200
+    response = client.post(path, headers=headers)
+    assert response.status_code == 201, response.text
+    inv = response.json()
+    assert inv["quote_id"] == q["id"] and Decimal(inv["total"]) == 20000000
+    assert inv["lines"][0]["designation"] == "Fondations"
+    assert (
+        client.patch(f"{API}/client-invoices/{inv['id']}", headers=headers, json={"title": "Autre"}).status_code == 422
+    )
+    assert client.post(path, headers=headers).status_code == 422
+    assert client.put(f"{API}/crm/quotes/{q['id']}", headers=headers, json=data).status_code == 422
+    invoice = f"/client-invoices/{inv['id']}"
+    assert "PROFORMA" in _pdf_text(client.get(f"{API}{invoice}/pdf", headers=headers).content)
+    result = client.post(f"{API}{invoice}/validate", headers=headers)
+    assert result.status_code == 200, result.text
+    assert q["number"] in _pdf_text(client.get(f"{API}{invoice}/pdf", headers=headers).content)
+    first = ""
+    original = b""
+    for amount, due in [(5000000, 15000000), (15000000, 0)]:
+        res = _receipt(client, headers, invoice + "/payments", reference=f"VIR-{amount}", amount=amount)
+        assert res.status_code == 201, res.text
+        pay = f"{API}/payments/{res.json()['id']}"
+        assert client.get(pay + "/receipt", headers=headers).status_code == 404
+        approved = client.post(pay + "/approve", headers=headers)
+        assert approved.status_code == 200, approved.text
+        receipt = client.get(pay + "/receipt", headers=headers)
+        text = " ".join(_pdf_text(receipt.content).split())
+        assert q["number"] in text and "Reste à payer" in text and "Cumul des paiements" in text, text
+        assert ("15 000 000 FCFA" if due else "Soldé") in text, text
+        detail = client.get(f"{API}{invoice}", headers=headers).json()
+        assert Decimal(detail["balance_due"]) == due and detail["payments"][-1]["receipt_available"]
+        if due:
+            first = pay
+            original = receipt.content
+        else:
+            assert client.get(first + "/receipt", headers=headers).content == original

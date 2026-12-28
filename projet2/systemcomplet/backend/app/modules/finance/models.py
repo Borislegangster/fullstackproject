@@ -178,6 +178,8 @@ class Payment(UUIDPk, Timestamps, Base):
     """Paiement entrant (client) ou sortant (fournisseur, sous-traitant, salarié…)."""
 
     __tablename__ = "payments"
+
+    receipt_balance: Mapped[dict[str, Any] | None] = json_col(None, nullable=True)
     __table_args__ = (Index("ix_payments_counterparty", "counterparty_type", "counterparty_id"),)
 
     number: Mapped[str] = str_col(40, nullable=False, unique=True)

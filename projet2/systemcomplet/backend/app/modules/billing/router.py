@@ -115,6 +115,75 @@ def create_invoice(
     data: InvoiceIn, db: Session = Depends(get_db), access: Access = Depends(get_access)
 ) -> dict[str, Any]:
     _require_project_finance(access, data.project_id, "billing:write")
+    return _create_invoice(data, db, access)
+
+
+@router.post("/client-invoices/from-quote/{quote_id}", status_code=201)
+def invoice_from_quote(
+    quote_id: uuid.UUID, db: Session = Depends(get_db), access: Access = Depends(get_access)
+) -> dict[str, Any]:
+    from app.modules.crm.models import Quote
+    from app.modules.crm.service import quote_pdf
+
+    access.require("crm:read")
+    access.require("billing:write")
+    quote = db.scalar(select(Quote).where(Quote.id == quote_id, Quote.deleted_at.is_(None)).with_for_update())
+    if not quote:
+        raise NotFound("Devis introuvable")
+    _require_project_finance(access, quote.project_id, "billing:write")
+    if quote.status not in ("signed", "sent", "viewed", "accepted") or quote.total <= 0:
+        raise BusinessRuleError("Sélectionnez un devis signé, envoyé ou accepté avec un montant positif.")
+    if not quote.organization_id and not quote.project_id:
+        raise BusinessRuleError("Associez le devis à un client ou à un projet avant de facturer.")
+    existing = db.scalar(
+        select(ClientInvoice)
+        .join(Quote, Quote.id == ClientInvoice.quote_id)
+        .where(Quote.number == quote.number, ClientInvoice.status != "cancelled", ClientInvoice.deleted_at.is_(None))
+    )
+    if existing:
+        raise BusinessRuleError(
+            f"Ce devis a déjà une facture ({existing.number}). Ouvrez-la pour enregistrer le règlement."
+        )
+    if quote.status == "signed":
+        quote_pdf(db, quote, require_company_signature=True)
+    ref = f"Devis {quote.number} rév. {quote.revision}"
+    # Conserver les lignes, sauf remise nécessitant une ligne nette pour éviter un écart d'arrondi.
+    if quote.discount_amount or any(line.discount_pct for line in quote.lines):
+        lines = [
+            InvoiceLineIn(
+                designation=f"{ref} — {quote.title} (remises déduites)"[:300],
+                unit="forfait",
+                quantity=Decimal(1),
+                unit_price=quote.subtotal - quote.discount_amount,
+            )
+        ]
+    else:
+        lines = [
+            InvoiceLineIn(
+                designation=line.designation, unit=line.unit, quantity=line.quantity, unit_price=line.unit_price
+            )
+            for line in quote.lines
+        ]
+    data = InvoiceIn(
+        project_id=quote.project_id,
+        organization_id=quote.organization_id,
+        issue_date=date.today(),
+        title=f"{ref} — {quote.title}"[:250],
+        tax_rate=quote.tax_rate,
+        currency=quote.currency,
+        lines=lines,
+    )
+    return _create_invoice(data, db, access, quote_id=quote.id, expected_total=quote.total)
+
+
+def _create_invoice(
+    data: InvoiceIn,
+    db: Session,
+    access: Access,
+    *,
+    quote_id: uuid.UUID | None = None,
+    expected_total: Decimal | None = None,
+) -> dict[str, Any]:
     values = data.model_dump(exclude={"lines"})
     if data.project_id and not data.organization_id:  # facture d'un projet : adressée au client du projet
         from app.modules.projects.models import Project
@@ -123,6 +192,7 @@ def create_invoice(
         values["organization_id"] = project.client_organization_id if project else None
     invoice = ClientInvoice(
         number=next_number(db, "client_invoice"),
+        quote_id=quote_id,
         status="draft",
         created_by_id=access.p.id,
         **values,
@@ -130,6 +200,8 @@ def create_invoice(
     for index, line in enumerate(data.lines):
         invoice.lines.append(ClientInvoiceLine(sort_order=index, **line.model_dump()))
     service.compute_invoice(invoice)
+    if expected_total is not None and invoice.total != expected_total:
+        raise BusinessRuleError("Le montant de la facture diffère du devis.")
     db.add(invoice)
     db.flush()
     audit.record(
@@ -185,6 +257,8 @@ def update_invoice(
 ) -> dict[str, Any]:
     invoice = _load(db, ClientInvoice, invoice_id, "Facture")
     _require_project_finance(access, invoice.project_id, "billing:write")
+    if invoice.quote_id:
+        raise BusinessRuleError("Facture issue d’un devis. Annulez-la avant de corriger le devis.")
     values = data.model_dump(exclude_unset=True, exclude={"lines"})
     lines = [line.model_dump() for line in data.lines] if data.lines is not None else None
     lifecycle.update_draft_invoice(db, invoice, values=values, lines=lines, user_id=access.p.id)
