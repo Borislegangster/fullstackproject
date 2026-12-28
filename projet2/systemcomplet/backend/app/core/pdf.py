@@ -813,8 +813,9 @@ def watermark(pdf_bytes: bytes, text: str) -> bytes:
             c.save()
             buf.seek(0)
             cache[(w, h)] = PdfReader(buf).pages[0]
-        page.merge_page(cache[(w, h)])
-        writer.add_page(page)
+        # Depuis pypdf 7, la page doit appartenir au writer avant de modifier son contenu.
+        target = writer.add_page(page)
+        target.merge_page(cache[(w, h)])
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()

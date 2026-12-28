@@ -421,7 +421,13 @@ def test_signature_recovery_on_rejected_s3_key(client: Any, db: Any, monkeypatch
     row = db.get(Quote, uuid.UUID(quote["id"]))
     signature = db.get(StoredFile, uuid.UUID(admin.preferences["signature_file_id"]))
     pdf = db.get(StoredFile, row.pdf_file_id)
-    assert "Signé par" in _pdf_text(read_private(pdf))
+    from app.core.pdf import watermark
+
+    original = read_private(pdf)
+    assert "Signé par" in _pdf_text(original)
+    marked = watermark(original, "COPIE CONTROLE")
+    assert "Signé par" in _pdf_text(marked) and "COPIE CONTROLE" in _pdf_text(marked)
+    assert read_private(pdf) == original
     assert client.get(f"{API}/signatures/me/saved", headers=headers).json()["saved"]
     preview = client.get(f"{API}/signatures/quote/{quote['id']}/pdf", headers=headers)
     assert preview.status_code == 200 and "Signé par" in _pdf_text(preview.content)
