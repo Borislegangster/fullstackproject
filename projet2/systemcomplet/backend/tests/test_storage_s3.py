@@ -32,3 +32,23 @@ def test_s3_storage_reads_secret_from_vault(monkeypatch):
     assert captured["aws_access_key_id"] == "cle-acces-de-test"
     assert captured["aws_secret_access_key"] == "valeur-du-coffre-s3"
     secrets_module.invalidate()
+
+
+def test_rejected_s3_read_fails_before_streaming(monkeypatch):
+    from unittest.mock import Mock
+
+    import boto3
+    import pytest
+    from botocore.exceptions import ClientError
+
+    from app.core.errors import ServiceUnavailable
+    from app.core.storage import S3Storage
+
+    client = Mock()
+    client.get_object.side_effect = ClientError({"Error": {"Code": "InvalidAccessKeyId"}}, "GetObject")
+    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: client)
+    storage = S3Storage()
+    for read in (storage.get, storage.stream):
+        with pytest.raises(ServiceUnavailable) as error:
+            read("quotes/example.pdf")
+        assert error.value.code == "STORAGE_UNAVAILABLE"

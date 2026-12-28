@@ -22,7 +22,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { PdfViewer } from "@/components/ui/pdf-viewer";
-import { api, errorMessage } from "@/lib/api";
+import { API_PREFIX, api, errorMessage } from "@/lib/api";
 import { fileSize } from "@/lib/format";
 
 /** Fichier à prévisualiser : `url` = lien d'accès contrôlé existant (affichage en ligne), jamais un lien public. */
@@ -194,8 +194,8 @@ export function FileViewer({
   const resolvedCallback = useRef(onResolved);
   resolvedCallback.current = onResolved;
   const declared = previewKind(source.name, source.mime);
-  const native = declared === "pdf" || declared === "image" || declared === "video" || declared === "audio";
-  const [resolved, setResolved] = useState<{ kind: Kind; url: string; name: string }>({ kind: declared, url: source.url, name: source.name });
+  const native = declared === "image" || declared === "video" || declared === "audio";
+  const [resolved, setResolved] = useState<{ kind: Kind; url: string; name: string; pdf?: Blob }>({ kind: declared, url: source.url, name: source.name });
   const [converted, setConverted] = useState<Converted | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(!native);
@@ -210,27 +210,34 @@ export function FileViewer({
       setLoading(false);
       return;
     }
-    if (source.size && source.size > MAX_CONVERT) {
+    if (declared !== "pdf" && source.size && source.size > MAX_CONVERT) {
       setLoading(false);
       setError("Fichier trop volumineux pour un aperçu (25 Mo max) : téléchargez-le.");
       return;
     }
-    // Format inconnu ou bureautique : le lien d'accès existant est lu une fois (en-têtes = nom et type réels).
+    // Une seule lecture, y compris quand seul le Content-Type révèle un PDF.
     const controller = new AbortController();
     let objectUrl: string | null = null;
     setLoading(true);
     (async () => {
       try {
-        const response = await fetch(source.url, { credentials: "include", signal: controller.signal, headers: { "X-Client-App": "web" } });
+        const url = new URL(source.url, window.location.href);
+        const response = url.origin === window.location.origin && url.pathname.startsWith(API_PREFIX + "/")
+          ? await api<Response>(url.pathname.slice(API_PREFIX.length) + url.search, { raw: true, signal: controller.signal })
+          : await fetch(source.url, { signal: controller.signal });
         if (!response.ok) throw new Error(response.status === 403 ? "Accès refusé à ce document." : "Document indisponible.");
         const disposition = response.headers.get("content-disposition") ?? "";
         const match = /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(disposition);
-        const name = match ? decodeURIComponent(match[1] ?? match[2]) : source.name;
+        const name = match?.[1] ? decodeURIComponent(match[1]) : match?.[2] ?? source.name;
         const mime = (response.headers.get("content-type") ?? source.mime ?? "").split(";")[0];
-        const kind = previewKind(name, mime);
+        const kind = declared === "pdf" ? "pdf" : previewKind(name, mime);
         resolvedCallback.current?.(name, mime);
         const blob = await response.blob();
-        if (kind === "office") {
+        if (controller.signal.aborted) return;
+        if (kind === "pdf") {
+          // Ne pas relire une URL blob: par fetch (bloqué par connect-src en production).
+          setResolved({ kind, url: source.url, name, pdf: blob });
+        } else if (kind === "office") {
           const form = new FormData();
           form.append("file", blob, name);
           setConverted(await api<Converted>("/files/preview", { form, signal: controller.signal }));
@@ -271,7 +278,7 @@ export function FileViewer({
       </div>
     );
   else if (error) body = <Empty text={error} action={fallback} />;
-  else if (kind === "pdf") body = <PdfViewer url={resolved.url} name={resolved.name} downloadUrl={download} fallbackAction={fallbackAction} />;
+  else if (kind === "pdf" && resolved.pdf) body = <PdfViewer file={resolved.pdf} name={resolved.name} downloadUrl={download} fallbackAction={fallbackAction} />;
   else if (kind === "image")
     body = (
       <div className="relative h-full overflow-auto bg-[conic-gradient(#f3f4f6_25%,#fff_0_50%,#f3f4f6_0_75%,#fff_0)] bg-[length:24px_24px]">
@@ -366,7 +373,7 @@ export function FilePreviewModal({ source, onClose }: { source: PreviewSource | 
               {[formatLabel(meta?.name ?? source.name, meta?.mime ?? source.mime), source.size ? fileSize(source.size) : null, "aperçu sécurisé"].filter(Boolean).join(" · ")}
             </p>
           </div>
-          <a href={source.url} target="_blank" rel="noopener noreferrer" className="hidden rounded-xl p-2 text-muted transition hover:bg-surface hover:text-ink sm:inline-flex" aria-label="Ouvrir dans un nouvel onglet">
+          <a data-no-preview href={source.url} target="_blank" rel="noopener noreferrer" className="hidden rounded-xl p-2 text-muted transition hover:bg-surface hover:text-ink sm:inline-flex" aria-label="Ouvrir dans un nouvel onglet">
             <ExternalLink className="h-5 w-5" />
           </a>
           <a href={source.downloadUrl ?? source.url} download={meta?.name ?? source.name} className="rounded-xl p-2 text-muted transition hover:bg-surface hover:text-ink" aria-label="Télécharger">

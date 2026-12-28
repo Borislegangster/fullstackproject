@@ -288,15 +288,15 @@ def run(
 
 def _remove_blobs(blobs: list[tuple[str, str]]) -> int:
     from app.core.config import settings
-    from app.core.storage import private_storage
+    from app.core.storage import SIGNATURE_RECOVERY_DIR, storage_for
 
-    storage = private_storage()
     removed = 0
     for backend, key in blobs:
-        if backend and backend != settings.PRIVATE_STORAGE_BACKEND:
+        recovery = backend == "local" and key.startswith(f"{SIGNATURE_RECOVERY_DIR}/")
+        if backend and backend != settings.PRIVATE_STORAGE_BACKEND and not recovery:
             continue
         try:
-            storage.delete(key)
+            storage_for(backend or settings.PRIVATE_STORAGE_BACKEND).delete(key)
             removed += 1
         except Exception:  # noqa: BLE001 - un fichier déjà absent ne bloque pas la remise à zéro
             log.warning("reset_blob_delete_failed", extra={"key": key})

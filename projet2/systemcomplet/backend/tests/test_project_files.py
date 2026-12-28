@@ -30,6 +30,27 @@ def _pdf() -> bytes:
     )
 
 
+def test_watermark_every_page_preserves_text_and_dimensions() -> None:
+    from reportlab.pdfgen.canvas import Canvas
+
+    from app.core.pdf import watermark
+
+    source = io.BytesIO()
+    canvas = Canvas(source)
+    sizes = [(595, 842), (595, 842), (842, 595)]
+    for i, size in enumerate(sizes):
+        canvas.setPageSize(size)
+        canvas.drawString(72, 400, f"Feuille {i}")
+        canvas.showPage()
+    canvas.save()
+    marked = PdfReader(io.BytesIO(watermark(source.getvalue(), "COPIE CONTROLE")))
+    assert len(marked.pages) == len(sizes)
+    for i, page in enumerate(marked.pages):
+        assert (page.mediabox.width, page.mediabox.height) == sizes[i]
+        text = page.extract_text()
+        assert f"Feuille {i}" in text and "COPIE CONTROLE" in text
+
+
 def _admin(client: Any, db: Any) -> dict[str, str]:
     admin = make_user(db, email=f"admin-files-{uuid.uuid4().hex[:6]}@example.com", roles=["ADMIN"])
     return login(client, admin.email)

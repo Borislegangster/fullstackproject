@@ -27,6 +27,7 @@ from app.core import audit
 from app.core.config import settings
 from app.core.errors import BusinessRuleError, NotFound
 from app.core.security import hmac_sign, keyring
+from app.core.storage import SIGNATURE_RECOVERY_DIR
 from app.core.utils import utcnow
 from app.modules.system.models import BackupJob
 
@@ -102,11 +103,15 @@ def _zip_files(workdir: Path) -> Path:
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for label, root in (("private", settings.PRIVATE_STORAGE_DIR), ("public", settings.PUBLIC_MEDIA_DIR)):
             base = Path(root)
-            if settings.PRIVATE_STORAGE_BACKEND == "s3" and label == "private":
-                continue  # stockage objet : répliqué / versionné côté fournisseur
-            if base.exists():
-                for file in base.rglob("*"):
-                    if file.is_file():
+            # Les signatures de secours restent locales, même après réparation de S3.
+            source = (
+                base / SIGNATURE_RECOVERY_DIR
+                if settings.PRIVATE_STORAGE_BACKEND == "s3" and label == "private"
+                else base
+            )
+            if source.exists():
+                for file in source.rglob("*"):
+                    if file.is_file() and not file.is_symlink() and not (source != base and file.name.endswith(".tmp")):
                         archive.write(file, f"{label}/{file.relative_to(base).as_posix()}")
     return target
 

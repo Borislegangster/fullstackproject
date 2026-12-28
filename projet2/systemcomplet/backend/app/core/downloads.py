@@ -12,12 +12,12 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import Principal, get_principal
-from app.core.errors import AppError, Forbidden, NotFound
+from app.core.errors import AppError, Forbidden, NotFound, ServiceUnavailable
 from app.core.files import read_private
 from app.core.preview import MAX_PREVIEW_BYTES, preview
 from app.core.ratelimit import rate_limit
 from app.core.security import sign_payload, verify_signed_payload
-from app.core.storage import private_storage
+from app.core.storage import storage_for
 from app.core.utils import utcnow
 from app.modules.system.models import StoredFile
 
@@ -67,6 +67,8 @@ def file_response(
         if stored.mime_type in PREVIEW_IMAGE_MIMES:
             try:
                 marked = watermark_image(read_private(stored), watermark_text)
+            except ServiceUnavailable:
+                raise
             except Exception as exc:
                 raise AppError("Image illisible : aperçu filigrané impossible", code="IMAGE_UNREADABLE") from exc
             return Response(
@@ -97,13 +99,17 @@ def file_response(
 
         try:
             marked = watermark(read_private(stored), watermark_text)
+        except ServiceUnavailable:
+            raise
         except Exception as exc:
             raise AppError("Document PDF illisible : diffusion filigranée impossible", code="PDF_UNREADABLE") from exc
         return Response(marked, media_type="application/pdf", headers=headers)
     if stored.encrypted:
         return Response(read_private(stored), media_type=stored.mime_type, headers=headers)
     headers["Content-Length"] = str(stored.size_bytes)
-    return StreamingResponse(private_storage().stream(stored.storage_key), media_type=stored.mime_type, headers=headers)
+    return StreamingResponse(
+        storage_for(stored.backend).stream(stored.storage_key), media_type=stored.mime_type, headers=headers
+    )
 
 
 def signed_url(

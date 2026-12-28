@@ -214,6 +214,7 @@ def sign(
         filename=f"signature-{signable.kind}-{reference}.png",
         mime="image/png",
         purpose="signatures",
+        signature_artifact=True,
         classification="confidential",
         uploaded_by_id=signer.user_id,
     )

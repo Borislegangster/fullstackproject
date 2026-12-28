@@ -3,16 +3,18 @@
 #   docker build -f infra/docker/api.Dockerfile -t globus/api:4.0.0 .
 # Processus : API = commande par défaut ; worker = `python -m app.workers.main` ; migrations = `alembic upgrade head`.
 
-FROM python:3.12-slim-bookworm AS build
+FROM python:3.12-slim-trixie AS build
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential \
+      libjpeg62-turbo-dev zlib1g-dev libfreetype-dev liblcms2-dev libwebp-dev libtiff-dev \
+      libopenjp2-7-dev libavif-dev libraqm-dev \
  && rm -rf /var/lib/apt/lists/*
 COPY backend/requirements.txt .
 RUN pip wheel --wheel-dir /wheels -r requirements.txt
 
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.12-slim-trixie AS runtime
 # pg_dump / pg_restore (sauvegardes chiffrées V4) : même version majeure que le serveur PostgreSQL.
 ARG PG_MAJOR=16
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -22,9 +24,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TZ=Africa/Douala
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg tzdata fonts-dejavu-core \
+      libjpeg62-turbo zlib1g libfreetype6 liblcms2-2 libwebp7 libwebpmux3 libwebpdemux2 \
+      libtiff6 libopenjp2-7 libavif16 libraqm0 \
  && install -d /usr/share/postgresql-common/pgdg \
  && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
- && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+ && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends "postgresql-client-${PG_MAJOR}" \
  && apt-get purge -y gnupg \
@@ -35,7 +39,11 @@ RUN groupadd --system --gid 10001 globus \
 WORKDIR /app
 COPY --from=build /wheels /wheels
 COPY backend/requirements.txt ./
-RUN pip install --no-index --find-links /wheels -r requirements.txt && rm -rf /wheels
+# Installer uniquement les roues déjà résolues et compilées, sans relire les URL sources.
+RUN pip install --no-index /wheels/*.whl \
+ && pip check \
+ && python -c "from PIL import features; assert all(features.check(f) for f in ('jpg','zlib','webp','avif','freetype2'))" \
+ && rm -rf /wheels
 COPY backend/alembic.ini ./
 COPY backend/alembic ./alembic
 COPY backend/app ./app

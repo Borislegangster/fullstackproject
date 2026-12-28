@@ -65,6 +65,9 @@ services:
 
   api:
     <<: *api-image
+    environment:
+      # Volume privé persistant partagé avec le worker.
+      SIGNATURE_LOCAL_FALLBACK: "${SIGNATURE_LOCAL_FALLBACK:-true}"
     depends_on:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }

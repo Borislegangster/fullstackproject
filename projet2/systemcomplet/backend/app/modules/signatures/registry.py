@@ -55,7 +55,13 @@ def _store(db: Session, data: bytes, *, filename: str, purpose: str, classificat
     from app.core.files import store_generated
 
     return store_generated(
-        db, data, filename=filename, mime="application/pdf", purpose=purpose, classification=classification
+        db,
+        data,
+        filename=filename,
+        mime="application/pdf",
+        purpose=purpose,
+        classification=classification,
+        signature_artifact=True,
     )
 
 
@@ -192,7 +198,7 @@ def _invoice_render(db: Session, invoice: Any) -> bytes:
 def _invoice_persist(db: Session, invoice: Any, data: bytes) -> None:
     from app.modules.billing.service import invoice_pdf
 
-    invoice_pdf(db, invoice, data)
+    invoice_pdf(db, invoice, data, signed=True)
 
 
 def _invoice_company(db: Session, invoice: Any) -> str | None:
@@ -224,7 +230,7 @@ def _credit_render(db: Session, note: Any) -> bytes:
 def _credit_persist(db: Session, note: Any, data: bytes) -> None:
     from app.modules.billing.service import credit_note_pdf
 
-    credit_note_pdf(db, note, data)
+    credit_note_pdf(db, note, data, signed=True)
 
 
 # ------------------------------------------------------------------------------------------------ reçus
@@ -237,7 +243,7 @@ def _receipt_render(db: Session, payment: Any) -> bytes:
 def _receipt_persist(db: Session, payment: Any, data: bytes) -> None:
     from app.modules.finance.payments import _receipt
 
-    _receipt(db, payment, data)
+    _receipt(db, payment, data, signed=True)
 
 
 def _receipt_company(db: Session, payment: Any) -> str | None:
@@ -324,7 +330,7 @@ def _report_render(db: Session, report: Any) -> bytes:
 def _report_persist(db: Session, report: Any, data: bytes) -> None:
     from app.modules.reports.executive import _pdf
 
-    report.pdf_file_id = _pdf(db, report, data).id
+    report.pdf_file_id = _pdf(db, report, data, signed=True).id
 
 
 def _passport_render(db: Session, project: Any) -> bytes:

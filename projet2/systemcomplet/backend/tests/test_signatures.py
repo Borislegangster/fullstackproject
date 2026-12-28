@@ -386,3 +386,107 @@ def test_invoice_signed_by_company_and_stamp_replaceable(client: Any, db: Any) -
     )
     reset = client.delete(f"{API}/signatures/stamp", headers=ah).json()
     assert reset["custom"] is False
+
+
+def test_signature_recovery_on_rejected_s3_key(client: Any, db: Any, monkeypatch: Any, tmp_path: Any) -> None:
+    import zipfile
+    from unittest.mock import Mock
+
+    from botocore.exceptions import ClientError
+
+    from app.core import storage
+    from app.core.config import settings
+    from app.core.files import read_private
+    from app.modules.admin.backups import _zip_files
+    from app.modules.crm.models import Quote
+    from app.modules.system.models import StoredFile
+
+    admin, headers = as_role(client, db, "ADMIN")
+    quote = _quote(client, headers, *_client_org(db))
+    assert client.post(f"{API}/crm/quotes/{quote['id']}/send", headers=headers).status_code == 200
+    s3 = Mock(spec=storage.S3Storage)
+    s3.name = "s3"
+    s3.put.side_effect = ClientError({"Error": {"Code": "InvalidAccessKeyId"}}, "PutObject")
+    monkeypatch.setattr(storage, "_private", s3)
+    monkeypatch.setattr(settings, "PRIVATE_STORAGE_BACKEND", "s3")
+    monkeypatch.setattr(settings, "PRIVATE_STORAGE_DIR", str(tmp_path / "private"))
+    monkeypatch.setattr(settings, "SIGNATURE_LOCAL_FALLBACK", True)
+    signed = _sign(client, headers, "quote", quote["id"], "company", remember=True)
+    assert signed.status_code == 200, signed.text
+    assert s3.put.call_count == 2
+
+    # Même après réparation du compte, le PDF et le tracé doivent être relus sur leur support réel.
+    monkeypatch.setattr(settings, "SIGNATURE_LOCAL_FALLBACK", False)
+    db.refresh(admin)
+    row = db.get(Quote, uuid.UUID(quote["id"]))
+    signature = db.get(StoredFile, uuid.UUID(admin.preferences["signature_file_id"]))
+    pdf = db.get(StoredFile, row.pdf_file_id)
+    from app.core.pdf import watermark
+
+    original = read_private(pdf)
+    assert "Signé par" in _pdf_text(original)
+    marked = watermark(original, "COPIE CONTROLE")
+    assert "Signé par" in _pdf_text(marked) and "COPIE CONTROLE" in _pdf_text(marked)
+    assert read_private(pdf) == original
+    assert client.get(f"{API}/signatures/me/saved", headers=headers).json()["saved"]
+    preview = client.get(f"{API}/signatures/quote/{quote['id']}/pdf", headers=headers)
+    assert preview.status_code == 200 and "Signé par" in _pdf_text(preview.content)
+    s3.get.assert_not_called()
+    with zipfile.ZipFile(_zip_files(tmp_path)) as backup:
+        for stored in (signature, pdf):
+            assert stored.encrypted and stored.backend == "local"
+            raw = (tmp_path / "private" / stored.storage_key).read_bytes()
+            assert raw != read_private(stored)
+            assert backup.read(f"private/{stored.storage_key}") == raw
+
+
+def test_no_silent_fallback_for_other_writes(db: Any, monkeypatch: Any) -> None:
+    from unittest.mock import Mock
+
+    import pytest
+    from botocore.exceptions import ClientError
+
+    from app.core import storage
+    from app.core.config import settings
+    from app.core.errors import ServiceUnavailable
+    from app.core.files import store_generated
+
+    s3 = Mock(spec=storage.S3Storage)
+    s3.name = "s3"
+    monkeypatch.setattr(storage, "_private", s3)
+    monkeypatch.setattr(settings, "PRIVATE_STORAGE_BACKEND", "s3")
+    s3.put.side_effect = ClientError({"Error": {"Code": "InvalidAccessKeyId"}}, "PutObject")
+    for enabled, signed in [(True, False), (False, True)]:
+        monkeypatch.setattr(settings, "SIGNATURE_LOCAL_FALLBACK", enabled)
+        with pytest.raises(ServiceUnavailable):
+            store_generated(
+                db, b"doc", filename="a.pdf", mime="application/pdf", purpose="quotes", signature_artifact=signed
+            )
+    monkeypatch.setattr(settings, "SIGNATURE_LOCAL_FALLBACK", True)
+    s3.put.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+    with pytest.raises(ClientError):
+        store_generated(db, b"doc", filename="a.pdf", mime="application/pdf", purpose="quotes", signature_artifact=True)
+
+
+def test_local_signature_failure_does_not_sign(client: Any, db: Any, monkeypatch: Any) -> None:
+    from unittest.mock import Mock
+
+    from botocore.exceptions import ClientError
+
+    from app.core import storage
+    from app.core.config import settings
+
+    _admin, headers = as_role(client, db, "ADMIN")
+    quote = _quote(client, headers)
+    s3 = Mock(spec=storage.S3Storage)
+    s3.name = "s3"
+    s3.put.side_effect = ClientError({"Error": {"Code": "InvalidAccessKeyId"}}, "PutObject")
+    monkeypatch.setattr(storage, "_private", s3)
+    monkeypatch.setattr(settings, "PRIVATE_STORAGE_BACKEND", "s3")
+    monkeypatch.setattr(settings, "SIGNATURE_LOCAL_FALLBACK", True)
+    monkeypatch.setattr(storage.LocalStorage, "put", Mock(side_effect=OSError("disk full")))
+    result = _sign(client, headers, "quote", quote["id"], "company", remember=True)
+    assert result.status_code == 503 and result.json()["error"]["code"] == "STORAGE_UNAVAILABLE"
+    state = client.get(f"{API}/signatures/quote/{quote['id']}", headers=headers).json()
+    assert not _party(state, "company")["signed"]
+    assert not client.get(f"{API}/signatures/me/saved", headers=headers).json()["saved"]

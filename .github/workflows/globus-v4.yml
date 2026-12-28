@@ -50,6 +50,10 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: ${{ env.ROOT }}/backend/requirements*.txt
+      - name: Bibliothèques de compilation de Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libjpeg-dev zlib1g-dev libfreetype-dev liblcms2-dev libwebp-dev libtiff-dev libopenjp2-7-dev libavif-dev libraqm-dev
       - run: pip install -r requirements-dev.txt
       - name: Ruff (lint + format)
         run: |
@@ -266,7 +270,9 @@ jobs:
       - name: Vulnérabilités Python (pip-audit)
         run: |
           pip install pip-audit
-          pip-audit -r ${{ env.ROOT }}/backend/requirements.txt --strict
+          # La révision officielle de Pillow est identifiée par commit, sans fiche de version PyPI.
+          # OSV audite toutes les versions résolues, y compris les préversions, sans ignorer de CVE.
+          pip-audit -r ${{ env.ROOT }}/backend/requirements.txt --strict --vulnerability-service osv
           pip-audit -r ${{ env.ROOT }}/services/stt/requirements.txt --strict
       - uses: actions/setup-node@v4
         with:
