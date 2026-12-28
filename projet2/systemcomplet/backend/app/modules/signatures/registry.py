@@ -117,6 +117,8 @@ def _quote_signed(db: Session, quote: Any, signature: Any) -> None:
     """Signature du client = acceptation du devis (« Bon pour accord »)."""
     from app.modules.crm.service import accept_quote
 
+    if signature.party == COMPANY and quote.status == "draft":
+        quote.status = "signed"
     if signature.party != CLIENT:
         return
     cert = signature.certificate or {}

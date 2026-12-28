@@ -26,6 +26,7 @@ interface PublicQuoteData {
   introduction?: string | null;
   terms?: string | null;
   status: string;
+  can_receive_otp?: boolean;
   currency: string;
   valid_until?: string | null;
   subtotal: string;
@@ -139,6 +140,10 @@ export function PublicQuote({ token }: { token: string }) {
       ) : expired ? (
         <Alert tone="warning" title="Devis expiré">
           La date de validité est dépassée : contactez votre conseiller pour obtenir une révision.
+        </Alert>
+      ) : ["sent", "viewed"].includes(quote.status) && quote.can_receive_otp === false ? (
+        <Alert tone="info" title="Consultation du devis">
+          Vous pouvez télécharger ce devis. Pour le signer en ligne, contactez votre conseiller GLOBUS afin de faire enregistrer votre adresse e-mail.
         </Alert>
       ) : ["sent", "viewed"].includes(quote.status) ? (
         <Card className="p-6">

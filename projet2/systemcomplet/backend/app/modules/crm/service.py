@@ -759,7 +759,7 @@ def normalize_schedule(quote: Quote) -> None:
     quote.payment_schedule = steps
 
 
-def quote_pdf(db: Session, quote: Quote) -> bytes:
+def quote_pdf(db: Session, quote: Quote, *, require_company_signature: bool = False) -> bytes:
     from app.core.pdf import (
         PdfDocument,
         amount_in_words,
@@ -844,7 +844,7 @@ def quote_pdf(db: Session, quote: Quote) -> bytes:
         amount_words_label="Arrêté le présent devis à la somme de",
         footer_note=f"Devis valable jusqu'au {fmt_date(quote.valid_until)} — acceptation en ligne depuis le lien reçu.",
     )
-    return sealed_pdf(
+    pdf = sealed_pdf(
         db,
         doc,
         kind="quote",
@@ -857,6 +857,12 @@ def quote_pdf(db: Session, quote: Quote) -> bytes:
         currency=quote.currency,
         party=(org.name if org else person),
     )
+    if require_company_signature and "company" not in doc.signatures:
+        raise BusinessRuleError(
+            "Le contenu du devis a changé. Vérifiez-le et signez-le à nouveau avant l’envoi.",
+            code="QUOTE_SIGNATURE_STALE",
+        )
+    return pdf
 
 
 def contract_pdf(db: Session, contract: Contract) -> bytes:
@@ -996,39 +1002,48 @@ def contract_pdf(db: Session, contract: Contract) -> bytes:
     )
 
 
-def send_quote(db: Session, quote: Quote, *, user_id: uuid.UUID) -> str:
+def send_quote(db: Session, quote: Quote, *, user_id: uuid.UUID, delivery_email: str | None = None) -> tuple[str, bool]:
     from app.core.files import store_generated
     from app.modules.notifications.service import queue_external
 
-    if quote.status not in ("draft", "sent", "viewed"):
-        raise BusinessRuleError("Seul un devis en brouillon ou envoyé peut être (ré)envoyé")
+    if quote.status not in ("draft", "signed", "sent", "viewed"):
+        raise BusinessRuleError("Ce devis ne peut plus être envoyé")
+    contact = db.get(Contact, quote.contact_id) if quote.contact_id else None
+    registered = contact.email if contact else None
+    if registered and delivery_email and registered != delivery_email:
+        raise BusinessRuleError("Utilisez l’adresse du contact du devis.", code="QUOTE_RECIPIENT_MISMATCH")
+    # Une adresse de transmission ne remplace jamais le contact habilité à accepter par OTP.
+    recipient = registered or delivery_email
     if not quote.lines:
         raise BusinessRuleError("Le devis ne contient aucune ligne")
     compute_quote(quote)
+    signed = quote.status == "signed"
+    # Rendre l'édition définitive, sans tampon BROUILLON. La transaction couvre aussi l'envoi.
+    quote.status = "sent"
     quote.sent_at = utcnow()
     token = random_token(32)
     quote.public_token_hash = sha256_hex(token)
     stored = store_generated(
         db,
-        quote_pdf(db, quote),
+        quote_pdf(db, quote, require_company_signature=signed),
         filename=f"{quote.number}-r{quote.revision}.pdf",
+        # Le PDF proposé à la signature client bénéficie du même secours que sa réédition.
+        signature_artifact=True,
         mime="application/pdf",
         purpose="quotes",
         classification="confidential",
         uploaded_by_id=user_id,
     )
     quote.pdf_file_id = stored.id
-    quote.status = "sent"
-    contact = db.get(Contact, quote.contact_id) if quote.contact_id else None
     link = f"{settings.PUBLIC_BASE_URL.rstrip('/')}/devis/{token}"
-    if contact and contact.email:
+    if recipient:
         queue_external(
             db,
             channel="email",
-            recipient=contact.email,
+            recipient=recipient,
             template_code="quote.sent",
             context={
-                "first_name": contact.first_name,
+                "first_name": contact.first_name if contact else "",
                 "number": quote.number,
                 "title": quote.title,
                 "total": quote.total,
@@ -1048,9 +1063,9 @@ def send_quote(db: Session, quote: Quote, *, user_id: uuid.UUID) -> str:
         action="SEND",
         resource_type="quote",
         resource_id=quote.id,
-        diff={"total": str(quote.total), "revision": quote.revision},
+        diff={"total": str(quote.total), "revision": quote.revision, "email_queued": bool(recipient)},
     )
-    return token
+    return token, bool(recipient)
 
 
 def revise_quote(db: Session, quote: Quote, *, user_id: uuid.UUID) -> Quote:
