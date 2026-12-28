@@ -197,6 +197,7 @@ def test_company_signs_quote_then_change_voids_it_and_double_regard(client: Any,
         json={"title": quote["title"], "nature": "travaux", "lines": lines},
     )
     assert changed.status_code == 200, changed.text
+    assert changed.json()["status"] == "draft"
     stale = _party(client.get(f"{API}/signatures/quote/{quote['id']}", headers=ah).json(), "company")
     assert stale["stale"] and not stale["signed"]
     assert "Signé par" not in _pdf_text(client.get(f"{API}/signatures/quote/{quote['id']}/pdf", headers=ah).content)
@@ -490,3 +491,107 @@ def test_local_signature_failure_does_not_sign(client: Any, db: Any, monkeypatch
     state = client.get(f"{API}/signatures/quote/{quote['id']}", headers=headers).json()
     assert not _party(state, "company")["signed"]
     assert not client.get(f"{API}/signatures/me/saved", headers=headers).json()["saved"]
+
+
+def test_signed_quote_send_without_contact_email_during_s3_outage(client: Any, db: Any, monkeypatch: Any) -> None:
+    import runpy
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from alembic import op
+    from botocore.exceptions import ClientError
+    from sqlalchemy import text
+
+    from app.core import storage
+    from app.core.config import settings
+    from app.core.files import read_private
+    from app.modules.notifications.models import NotificationDelivery
+    from app.modules.system.models import StoredFile
+
+    _admin, headers = as_role(client, db, "ADMIN")
+    org, contact = _client_org(db)
+    contact.email = None
+    db.commit()
+    quote = _quote(client, headers, org, contact)
+    path = f"{API}/crm/quotes/{quote['id']}"
+    s3 = Mock(spec=storage.S3Storage)
+    s3.name = "s3"
+    s3.put.side_effect = ClientError({"Error": {"Code": "InvalidAccessKeyId"}}, "PutObject")
+    monkeypatch.setattr(storage, "_private", s3)
+    monkeypatch.setattr(settings, "PRIVATE_STORAGE_BACKEND", "s3")
+    monkeypatch.setattr(settings, "SIGNATURE_LOCAL_FALLBACK", True)
+
+    assert _sign(client, headers, "quote", quote["id"], "company").status_code == 200
+    detail = client.get(path, headers=headers).json()
+    assert detail["status"] == "signed" and not detail["sent_at"] and not detail["has_contact_email"]
+    before = _pdf_text(client.get(f"{path}/pdf", headers=headers).content)
+    assert "Signé par" in before and "BROUILLON" not in before
+
+    # Rejouer la reprise d'un brouillon signé sous la version précédente.
+    db.execute(text("UPDATE quotes SET status = 'draft', updated_at = created_at WHERE id = :id"), {"id": quote["id"]})
+    db.commit()
+    migration = runpy.run_path(str(Path(__file__).parents[1] / "alembic/versions/0020_signed_quotes.py"))
+    monkeypatch.setattr(op, "execute", lambda sql: db.execute(text(sql)))
+    migration["upgrade"]()
+    db.commit()
+    signed = client.get(f"{API}/crm/quotes?status=signed", headers=headers).json()["items"]
+    assert quote["id"] in [q["id"] for q in signed]
+
+    delivered_to = "transmission@example.com"
+    sent = client.post(f"{path}/send", headers=headers, json={"delivery_email": delivered_to})
+    assert sent.status_code == 200, sent.text
+    result = sent.json()
+    assert result["status"] == "sent" and result["email_queued"] and result["sent_at"]
+    stored = db.get(StoredFile, uuid.UUID(result["pdf_file_id"]))
+    assert stored.backend == "local" and stored.encrypted
+    pdf = read_private(stored)
+    assert "Signé par" in _pdf_text(pdf) and "BROUILLON" not in _pdf_text(pdf)
+    assert client.get(f"{path}/pdf", headers=headers).content == pdf
+    event = next(e for e in _events(db, "notification.dispatch") if e.payload["email_template"] == "quote.sent")
+    assert event.payload["attachments"] == [str(stored.id)]
+    delivery = db.get(NotificationDelivery, uuid.UUID(event.payload["delivery_ids"][0]))
+    assert delivery.recipient == delivered_to
+    from app.modules.notifications.service import send_delivery
+
+    provider = Mock()
+    provider.send.return_value = None
+    monkeypatch.setattr("app.providers.email.get_email_provider", lambda: provider)
+    send_delivery(db, delivery, event.payload)
+    message = provider.send.call_args.args[0]
+    assert message.to == [delivered_to] and message.attachments == [(stored.original_name, pdf, "application/pdf")]
+    assert result["public_url"] in message.html
+    public = f"{API}/public/quotes/{result['public_url'].rsplit('/', 1)[-1]}"
+    assert client.get(f"{public}/pdf").content == pdf
+    opened = client.get(public).json()
+    assert opened["status"] == "viewed" and not opened["can_receive_otp"]
+    assert client.post(f"{public}/otp").json()["error"]["code"] == "NO_CONTACT_EMAIL"
+    resent = client.post(f"{path}/send", headers=headers).json()
+    assert not resent["email_queued"] and resent["public_url"] != result["public_url"]
+    assert client.get(public).status_code == 404
+
+
+def test_quote_signed_then_sent_to_registered_contact_and_accepted(client: Any, db: Any) -> None:
+    _admin, headers = as_role(client, db, "ADMIN")
+    quote = _quote(client, headers, *_client_org(db))
+    path = f"{API}/crm/quotes/{quote['id']}"
+    assert _sign(client, headers, "quote", quote["id"], "company").status_code == 200
+    refused = client.post(f"{path}/send", headers=headers, json={"delivery_email": "other@example.com"})
+    assert refused.status_code == 422
+    assert client.get(path, headers=headers).json()["status"] == "signed"
+    sent = client.post(f"{path}/send", headers=headers).json()
+    assert sent["email_queued"] and sent["status"] == "sent"
+    public = f"{API}/public/quotes/{sent['public_url'].rsplit('/', 1)[-1]}"
+    otp = client.post(f"{public}/otp").json()
+    accepted = client.post(
+        f"{public}/accept",
+        json={
+            "full_name": "Client Test",
+            "accept_terms": True,
+            "signature_image": _drawing(2),
+            "otp_token": otp["otp_token"],
+            "code": otp["test_code"],
+        },
+    )
+    assert accepted.status_code == 200 and accepted.json()["status"] == "accepted"
+    pdf = _pdf_text(client.get(f"{public}/pdf").content)
+    assert pdf.count("Signé par") == 2 and "BROUILLON" not in pdf

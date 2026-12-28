@@ -319,8 +319,10 @@ def public_quote(token: str, db: Session = Depends(get_db)) -> dict[str, Any]:
         quote.status = "viewed"
         quote.viewed_at = utcnow()
         db.commit()
+    contact = db.get(Contact, quote.contact_id) if quote.contact_id else None
     return jsonable(
         {
+            "can_receive_otp": bool(contact and contact.email),
             "number": quote.number,
             "revision": quote.revision,
             "title": quote.title,
@@ -1029,7 +1031,9 @@ def _get_quote(db: Session, quote_id: uuid.UUID) -> Quote:
 def get_quote(
     quote_id: uuid.UUID, principal: Principal = Depends(require("crm:read")), db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    return _quote_out(_get_quote(db, quote_id))
+    quote = _get_quote(db, quote_id)
+    contact = db.get(Contact, quote.contact_id) if quote.contact_id else None
+    return {**_quote_out(quote), "has_contact_email": bool(contact and contact.email)}
 
 
 @router.put("/quotes/{quote_id}")
@@ -1040,8 +1044,9 @@ def update_quote(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     quote = _get_quote(db, quote_id)
-    if quote.status != "draft":
-        raise BusinessRuleError("Seul un devis en brouillon est modifiable : créez une révision", code="QUOTE_LOCKED")
+    if quote.status not in ("draft", "signed"):
+        raise BusinessRuleError("Ce devis a déjà été diffusé. Créez une révision.", code="QUOTE_LOCKED")
+    was_signed = quote.status == "signed"
     for key, value in data.model_dump(exclude={"lines"}).items():
         setattr(quote, key, value)
     quote.lines.clear()
@@ -1050,6 +1055,18 @@ def update_quote(
         quote.lines.append(QuoteLine(sort_order=index, **line.model_dump()))
     service.compute_quote(quote)
     service.normalize_schedule(quote)
+    if was_signed:
+        # Le sceau doit refléter les nouvelles lignes avant de décider si la signature reste valable.
+        from app.modules.documents.seals import signatures_of
+        from app.modules.signatures import registry
+        from app.modules.signatures import service as signing
+
+        _, seal = signing.current_pdf(db, registry.get("quote"), quote)
+        if not any(
+            sig.party == registry.COMPANY and sig.signed_hash == seal.content_hash
+            for sig in signatures_of(db, kind="quote", entity_id=quote.id)
+        ):
+            quote.status = "draft"
     audit.record(
         db,
         family="business",
@@ -1063,14 +1080,27 @@ def update_quote(
     return _quote_out(quote)
 
 
+class QuoteSendIn(BaseModel):
+    delivery_email: EmailStr | None = None
+
+
 @router.post("/quotes/{quote_id}/send")
 def send_quote(
-    quote_id: uuid.UUID, principal: Principal = Depends(require("crm:write")), db: Session = Depends(get_db)
+    quote_id: uuid.UUID,
+    data: QuoteSendIn | None = None,
+    principal: Principal = Depends(require("crm:write")),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     quote = _get_quote(db, quote_id)
-    token = service.send_quote(db, quote, user_id=principal.id)
+    token, queued = service.send_quote(
+        db, quote, user_id=principal.id, delivery_email=data.delivery_email if data else None
+    )
     db.commit()
-    return {**_quote_out(quote), "public_url": f"{settings.PUBLIC_BASE_URL.rstrip('/')}/devis/{token}"}
+    return {
+        **_quote_out(quote),
+        "public_url": f"{settings.PUBLIC_BASE_URL.rstrip('/')}/devis/{token}",
+        "email_queued": queued,
+    }
 
 
 @router.post("/quotes/{quote_id}/revise", status_code=201)

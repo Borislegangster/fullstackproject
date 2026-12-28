@@ -29,7 +29,7 @@ const UNIVERSES = ["HOME", "BUSINESS", "PREMIUM", "DIASPORA", "ENGINEERING"];
 const LEAD_STATUSES = ["new", "contacted", "qualified", "nurturing", "unqualified", "lost", "converted"];
 const LEAD_SOURCES = ["website", "describe_project", "estimator", "phone", "whatsapp", "email", "salon", "referral", "walk_in", "chatbot", "social", "other"];
 const STAGES = ["qualification", "discovery", "proposal", "negotiation", "won", "lost"];
-const QUOTE_STATUSES = ["draft", "sent", "viewed", "accepted", "rejected", "expired", "superseded"];
+const QUOTE_STATUSES = ["draft", "signed", "sent", "viewed", "accepted", "rejected", "expired", "superseded"];
 const ACTIVITY_KINDS = ["call", "email", "meeting", "whatsapp", "sms", "note", "visit", "task", "follow_up"];
 const opts = (values: string[]) => values.map((v) => ({ value: v, label: optionLabel(v) }));
 
@@ -1126,7 +1126,8 @@ export function QuoteDetail({ id }: { id: string }) {
   const toast = useToast();
   const router = useRouter();
   const quote = useApi<Row>(`/crm/quotes/${id}`);
-  const [dialog, setDialog] = useState<null | "edit" | "reject" | "contract">(null);
+  const [dialog, setDialog] = useState<null | "edit" | "reject" | "contract" | "send">(null);
+  const [deliveryEmail, setDeliveryEmail] = useState("");
   const [publicUrl, setPublicUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   if (quote.loading && !quote.data) return <Skeleton className="h-96 w-full" />;
@@ -1139,6 +1140,26 @@ export function QuoteDetail({ id }: { id: string }) {
     return acc;
   }, {});
   const proof = (q.acceptance_proof ?? {}) as Row;
+  const unsent = q.status === "draft" || q.status === "signed";
+  const send = async (email?: string) => {
+    setBusy(true);
+    try {
+      const res = await api<Row>(`/crm/quotes/${id}/send`, {
+        method: "POST",
+        body: email ? { delivery_email: email } : undefined,
+      });
+      quote.setData({ ...res, has_contact_email: q.has_contact_email });
+      setPublicUrl(res.public_url ?? null);
+      setDeliveryEmail("");
+      setDialog(null);
+      if (res.email_queued) toast.success("Envoi programmé", "Le PDF et le lien sécurisé ont été placés dans la file d’envoi.");
+      else toast.success("Lien créé", "Aucun e-mail envoyé. Copiez le lien pour le transmettre au client.");
+    } catch (err) {
+      toast.error("Envoi impossible", errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className="space-y-5">
       <PageTitle
@@ -1151,30 +1172,14 @@ export function QuoteDetail({ id }: { id: string }) {
             <a href={apiUrl(`/crm/quotes/${id}/pdf`)} target="_blank" rel="noopener noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-brand-700 ring-1 ring-brand-200 hover:bg-brand-50">
               <Download className="h-3.5 w-3.5" /> PDF
             </a>
-            {can("crm:write") && q.status === "draft" ? (
+            {can("crm:write") && unsent ? (
               <Button size="sm" variant="secondary" onClick={() => setDialog("edit")}>
                 Modifier
               </Button>
             ) : null}
-            {can("crm:write") && ["draft", "sent", "viewed"].includes(q.status) ? (
-              <Button
-                size="sm"
-                loading={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    const res = await api<Row>(`/crm/quotes/${id}/send`, { method: "POST" });
-                    quote.setData(res);
-                    setPublicUrl(res.public_url ?? null);
-                    toast.success("Devis envoyé", "Le client reçoit un lien sécurisé pour le consulter et l'accepter par code OTP.");
-                  } catch (err) {
-                    toast.error("Envoi impossible", errorMessage(err));
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                <Send className="h-4 w-4" /> {q.status === "draft" ? "Envoyer" : "Renvoyer"}
+            {can("crm:write") && (unsent || ["sent", "viewed"].includes(q.status)) ? (
+              <Button size="sm" loading={busy} onClick={() => q.has_contact_email ? void send() : setDialog("send")}>
+                <Send className="h-4 w-4" /> {unsent ? "Envoyer" : "Renvoyer"}
               </Button>
             ) : null}
             {can("crm:write") && ["sent", "viewed", "rejected", "expired"].includes(q.status) ? (
@@ -1222,12 +1227,17 @@ export function QuoteDetail({ id }: { id: string }) {
         </Alert>
       ) : null}
       {q.rejected_reason ? <Alert tone="danger" title={`Refusé le ${dateTime(q.rejected_at)}`}>{q.rejected_reason}</Alert> : null}
-      <SignaturePanel kind="quote" entityId={id} onChange={() => void quote.reload()} />
+      {q.status === "signed" ? (
+        <Alert tone="success" title="Signé par GLOBUS">
+          Ce devis est prêt à être envoyé au client. Toute modification du contenu signé nécessitera une nouvelle signature.
+        </Alert>
+      ) : null}
+      <SignaturePanel key={q.status} kind="quote" entityId={id} onChange={() => void quote.reload()} />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Stat label="Total TTC" value={money(q.total, cur)} hint={`HT ${money(q.subtotal, cur)} · TVA ${number(q.tax_rate, 2)} %`} tone="info" />
         <Stat label="Remise" value={money(q.discount_amount, cur)} />
         <Stat label="Validité" value={date(q.valid_until)} />
-        <Stat label="Suivi" value={q.viewed_at ? `Consulté ${relative(q.viewed_at)}` : q.sent_at ? `Envoyé ${relative(q.sent_at)}` : "Brouillon"} />
+        <Stat label="Suivi" value={q.viewed_at ? `Consulté ${relative(q.viewed_at)}` : q.sent_at ? `Envoyé ${relative(q.sent_at)}` : q.status === "signed" ? "Prêt à envoyer" : "Brouillon"} />
       </div>
       {q.introduction ? <Card className="whitespace-pre-line p-5 text-sm">{q.introduction}</Card> : null}
       <Card>
@@ -1295,12 +1305,27 @@ export function QuoteDetail({ id }: { id: string }) {
         </Card>
       ) : null}
 
+      <Modal open={dialog === "send"} onClose={() => { if (!busy) { setDialog(null); setDeliveryEmail(""); } }} title="Transmettre le devis">
+        <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void send(deliveryEmail.trim()); }}>
+          <Alert tone="info" title="Aucun e-mail sur la fiche du contact">
+            Saisissez une adresse pour cet envoi ou créez un lien à partager. Pour accepter le devis en ligne par code, le client doit avoir une adresse enregistrée sur sa fiche.
+          </Alert>
+          <Field label="Adresse e-mail pour cet envoi">
+            <Input type="email" required maxLength={254} value={deliveryEmail} onChange={(e) => setDeliveryEmail(e.target.value)} />
+          </Field>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="button" variant="secondary" disabled={busy} onClick={() => void send()}>Créer le lien uniquement</Button>
+            <Button type="submit" loading={busy} disabled={busy || !deliveryEmail.trim()}>Envoyer le PDF et le lien</Button>
+          </div>
+        </form>
+      </Modal>
       <Modal open={dialog === "edit"} onClose={() => setDialog(null)} title="Modifier le devis" size="full">
         <QuoteEditor
           quote={q}
           onCancel={() => setDialog(null)}
           onSaved={(saved) => {
             quote.setData(saved);
+            void quote.reload();
             setDialog(null);
           }}
         />
