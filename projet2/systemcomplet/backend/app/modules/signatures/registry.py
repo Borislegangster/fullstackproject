@@ -251,7 +251,7 @@ def _receipt_ht_render(db: Session, payment: Any) -> bytes:
     from app.modules.finance.payments import receipt_bytes
 
     if not payment.original_receipt_file_id:
-        raise NotFound("Rectificatif introuvable")
+        raise NotFound("Reçu réédité introuvable")
     return receipt_bytes(db, payment)
 
 
@@ -269,7 +269,7 @@ def _receipt_persist(db: Session, payment: Any, data: bytes) -> None:
 
 def _receipt_company(db: Session, payment: Any) -> str | None:
     if payment.original_receipt_file_id:
-        return "Reçu initial conservé. Signez le rectificatif HT."
+        return "Reçu initial conservé. Signez la nouvelle édition du reçu."
     return None if payment.receipt_file_id else "Reçu pas encore émis (paiement non confirmé)"
 
 
@@ -451,7 +451,7 @@ SIGNABLES: dict[str, Signable] = {
         ),
         Signable(
             kind="receipt_ht",
-            label="Reçu de paiement rectificatif HT",
+            label="Reçu de paiement",
             model="app.modules.finance.models:Payment",
             entity_type="payment",
             render=_receipt_ht_render,
@@ -460,7 +460,7 @@ SIGNABLES: dict[str, Signable] = {
             reference=lambda p: f"{p.number}-HT",
             title=lambda p: p.counterparty_label or "Encaissement",
             read_perm="finance:read",
-            company_block=lambda db, p: None if p.original_receipt_file_id else "Rectificatif non émis",
+            company_block=lambda db, p: None if p.original_receipt_file_id else "Reçu non réédité",
         ),
         Signable(
             kind="payment_notice",
