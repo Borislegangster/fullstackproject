@@ -1121,12 +1121,90 @@ export function QuotesList() {
   );
 }
 
+function QuoteOrganizationDialog({ quote, onClose, onSaved }: { quote: Row; onClose: () => void; onSaved: (q: Row) => void }) {
+  const toast = useToast();
+  const [organization, setOrganization] = useState<string | null>(null);
+  const [contact, setContact] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const change = quote.organization_change;
+  const references = [...change.invoices, ...change.receipts].map((item) => item.number).join(", ");
+  const save = async () => {
+    if (busy || !organization || organization === quote.organization_id) return;
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await api<Row>(`/crm/quotes/${quote.id}/organization`, {
+        method: "PATCH",
+        body: { organization_id: organization, previous_organization_id: quote.organization_id, contact_id: contact },
+      });
+      toast.success("Organisation modifiée", "Les documents ont été réédités. Vérifiez-les et signez-les à nouveau.");
+      onSaved(updated);
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal open onClose={() => { if (!busy) onClose(); }} title="Modifier l’organisation">
+      <div className="space-y-4">
+        <p className="text-sm">{quote.number} · {quote.organization_name || "Sans organisation"}</p>
+        <Field label="Nouvelle organisation cliente">
+          <RefSelect source={REFS.clientOrganizations} value={organization} disabled={busy} onChange={(v) => { setOrganization(v); setContact(null); setError(""); }} />
+        </Field>
+        {organization && organization !== quote.organization_id ? (
+          <Field label="Contact de la nouvelle organisation (facultatif)">
+            <RefSelect key={organization} source={{ ...REFS.contacts, query: { organization_id: organization } }} value={contact} disabled={busy} onChange={setContact} />
+          </Field>
+        ) : null}
+        <p className="text-sm text-muted">Le contact précédent sera détaché du devis. Les montants, les versements et le reste à payer ne changeront pas.</p>
+        <Alert tone="warning" title="Documents à signer à nouveau">
+          Le devis et les pièces suivantes seront réédités avec le nouveau client et les originaux seront conservés dans l’historique.
+          <div className="my-1 font-semibold">{references}</div>
+          L’ancien lien client sera désactivé. Le devis repassera en brouillon pour signature et nouvel accord du client.
+        </Alert>
+        {error ? <Alert tone="danger">{error}</Alert> : null}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="secondary" disabled={busy} onClick={onClose}>Annuler</Button>
+          <Button loading={busy} disabled={busy || !organization || organization === quote.organization_id} onClick={() => void save()}>Modifier et rééditer</Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function QuoteDocumentHistory({ quote }: { quote: Row }) {
+  const [selected, setSelected] = useState<Row | null>(null);
+  const { invoices, receipts, history } = quote.organization_change;
+  return (
+    <Card className="space-y-3 p-4">
+      <p className="font-semibold">Factures et reçus liés</p>
+      <div className="flex flex-wrap gap-2">
+        {[...invoices, ...receipts].map((item) => (
+          <Button key={item.id} variant="secondary" size="sm" onClick={() => setSelected(selected?.id === item.id ? null : item)}>
+            <FileSignature className="h-4 w-4" /> {item.number}
+          </Button>
+        ))}
+      </div>
+      {selected ? <SignaturePanel key={selected.id} kind={selected.kind} entityId={selected.id} /> : null}
+      <details className="text-sm">
+        <summary className="cursor-pointer">Éditions précédentes ({history.length})</summary>
+        {history.map((item: Row) => (
+          <a key={item.id} href={apiUrl(`/crm/quotes/${quote.id}/archives/${item.id}/pdf`)} target="_blank" rel="noopener noreferrer" className="mt-2 block text-brand-700 hover:underline">
+            {item.kind} {item.reference} · {item.organization} · {dateTime(item.created_at)}
+          </a>
+        ))}
+      </details>
+    </Card>
+  );
+}
+
 export function QuoteDetail({ id }: { id: string }) {
   const { can } = useAuth();
   const toast = useToast();
   const router = useRouter();
   const quote = useApi<Row>(`/crm/quotes/${id}`);
-  const [dialog, setDialog] = useState<null | "edit" | "reject" | "contract" | "send">(null);
+  const [dialog, setDialog] = useState<null | "edit" | "reject" | "contract" | "send" | "organization">(null);
   const [deliveryEmail, setDeliveryEmail] = useState("");
   const [publicUrl, setPublicUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1148,7 +1226,7 @@ export function QuoteDetail({ id }: { id: string }) {
         method: "POST",
         body: email ? { delivery_email: email } : undefined,
       });
-      quote.setData({ ...res, has_contact_email: q.has_contact_email });
+      quote.setData({ ...q, ...res });
       setPublicUrl(res.public_url ?? null);
       setDeliveryEmail("");
       setDialog(null);
@@ -1165,14 +1243,17 @@ export function QuoteDetail({ id }: { id: string }) {
       <PageTitle
         eyebrow={<Link href="/erp/crm?onglet=devis" className="hover:underline">Devis</Link>}
         title={`${q.number}${q.revision > 1 ? ` — révision ${q.revision}` : ""}`}
-        subtitle={q.title}
+        subtitle={[q.title, q.organization_name].filter(Boolean).join(" · ")}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={q.status} />
             <a href={apiUrl(`/crm/quotes/${id}/pdf`)} target="_blank" rel="noopener noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-brand-700 ring-1 ring-brand-200 hover:bg-brand-50">
               <Download className="h-3.5 w-3.5" /> PDF
             </a>
-            {can("crm:write") && unsent ? (
+            {q.organization_change && ["draft", "signed", "sent", "viewed", "accepted"].includes(q.status) ? (
+              <Button size="sm" variant="secondary" onClick={() => setDialog("organization")}>Modifier l’organisation</Button>
+            ) : null}
+            {can("crm:write") && unsent && !q.invoiced ? (
               <Button size="sm" variant="secondary" onClick={() => setDialog("edit")}>
                 Modifier
               </Button>
@@ -1232,7 +1313,21 @@ export function QuoteDetail({ id }: { id: string }) {
           Ce devis est prêt à être envoyé au client. Toute modification du contenu signé nécessitera une nouvelle signature.
         </Alert>
       ) : null}
-      <SignaturePanel key={q.status} kind="quote" entityId={id} onChange={() => void quote.reload()} />
+      {dialog === "organization" && q.organization_change ? (
+        <QuoteOrganizationDialog quote={q} onClose={() => setDialog(null)} onSaved={(updated) => {
+          quote.setData(updated);
+          setPublicUrl(null);
+          setDeliveryEmail("");
+          setDialog(null);
+        }} />
+      ) : null}
+      {q.organization_change?.history.length && q.status === "draft" ? (
+        <Alert tone="warning" title="Nouvelle édition à signer">
+          Les règlements sont conservés. Signez le devis, puis ouvrez chaque pièce liée ci-dessous pour vérifier son PDF et la signer.
+        </Alert>
+      ) : null}
+      <SignaturePanel key={`${q.status}-${q.organization_id}`} kind="quote" entityId={id} onChange={() => void quote.reload()} />
+      {q.organization_change?.history.length ? <QuoteDocumentHistory key={q.organization_id} quote={q} /> : null}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Stat label="Total TTC" value={money(q.total, cur)} hint={`HT ${money(q.subtotal, cur)} · TVA ${number(q.tax_rate, 2)} %`} tone="info" />
         <Stat label="Remise" value={money(q.discount_amount, cur)} />

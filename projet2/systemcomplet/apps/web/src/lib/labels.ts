@@ -790,6 +790,8 @@ export const FIELD_LABELS: Record<string, string> = {
   variants_allowed: "Variantes autorisées",
   vehicle_plate: "Immatriculation du véhicule",
   vendor: "Prestataire",
+  previous_organization_id: "Organisation précédente",
+  verification: "Vérification du document",
   verification_notes: "Notes de vérification",
   version_a_id: "Version A",
   version_b_id: "Version B",
