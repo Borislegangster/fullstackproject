@@ -174,7 +174,10 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
           { key: "kind", label: "Catégorie", render: (r) => invoiceCategory(r), hideOnMobile: true },
           { key: "issue_date", label: "Émise le", format: "date", sortable: true },
           { key: "due_date", label: "Échéance", format: "date" },
-          { key: "total", label: "TTC", format: "money", align: "right", sortable: true },
+          {
+            key: "total", label: "Total", align: "right", sortable: true,
+            render: (r) => `${money(r.collection_total ?? r.total, r.currency === "XAF" ? "FCFA" : r.currency)} ${r.collection_basis ?? "TTC"}`,
+          },
           { key: "balance_due", label: "Reste dû", format: "money", align: "right" },
           { key: "status", label: "Statut", format: "status" },
         ],
@@ -200,7 +203,9 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
                 { label: "Objet", value: r.title },
                 { label: "Catégorie", value: invoiceCategory(r) },
                 { label: "Émise / échéance", value: `${date(r.issue_date)} · ${date(r.due_date)}` },
-                { label: "HT / TVA / TTC", value: `${money(r.subtotal)} / ${money(r.tax_amount)} / ${money(r.total)}` },
+                r.collection_basis === "HT"
+                  ? { label: "Total HT", value: money(r.collection_total, r.currency === "XAF" ? "FCFA" : r.currency) }
+                  : { label: "HT / TVA / TTC", value: `${money(r.subtotal)} / ${money(r.tax_amount)} / ${money(r.total)}` },
                 { label: "Payé", value: money(r.amount_paid) },
                 { label: "Reste dû", value: money(r.balance_due) },
                 { label: "Envoyée le", value: r.sent_at ? dateTime(r.sent_at) : "—" },
@@ -322,7 +327,13 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
             perms: ["finance:write", "billing:write"],
             tone: "accent",
             initial: (r) => receiptInitial(toNumber(r.balance_due)),
-            fields: RECEIPT_FIELDS,
+            fields: (r) => r.collection_basis === "HT" ? {
+              ...RECEIPT_FIELDS,
+              amount: {
+                label: "Montant encaissé HT",
+                help: `Total HT de la facture · ${money(r.collection_total, r.currency === "XAF" ? "FCFA" : r.currency)}. Pour une avance, saisissez uniquement le montant reçu.`,
+              },
+            } : RECEIPT_FIELDS,
             success: RECEIPT_SUCCESS,
           },
           { key: "credit", label: "Émettre une facture d'avoir", endpoint: "POST /client-invoices/{invoice_id}/credit-notes", when: (r) => ["validated", "sent", "partially_paid", "overdue", "paid"].includes(r.status), perms: ["billing:validate"], tone: "danger", success: "Facture d'avoir émise (PDF disponible)" },

@@ -80,7 +80,15 @@ class InvoiceIn(BaseModel):
 
 
 def _client_invoice_out(i: ClientInvoice) -> dict[str, Any]:
-    return jsonable({**serialize(i), "lines": [serialize(line) for line in i.lines], "balance_due": i.balance_due})
+    return jsonable(
+        {
+            **serialize(i),
+            "lines": [serialize(line) for line in i.lines],
+            "collection_basis": i.collection_basis,
+            "collection_total": i.collection_total,
+            "balance_due": i.balance_due,
+        }
+    )
 
 
 @router.get("/client-invoices")

@@ -679,6 +679,7 @@ def get_payment(
     return jsonable(
         {
             **data,
+            "can_rectify_ht": access.has("finance:approve") and payments.can_rectify_receipt_ht(db, payment),
             "allocations": [
                 {**serialize(a), **_allocation_label(db, a.target_type, a.target_id)} for a in payment.allocations
             ],
@@ -843,9 +844,25 @@ def refresh_payment(
     return jsonable(serialize(payment))
 
 
+@router.post("/payments/{payment_id}/receipt/rectify-ht")
+def rectify_receipt_ht(
+    payment_id: uuid.UUID, db: Session = Depends(get_db), access: Access = Depends(get_access)
+) -> dict[str, Any]:
+    access.require("finance:approve")
+    access.require("finance:read")
+    payment = db.get(Payment, payment_id, with_for_update=True)
+    if payment is None:
+        raise NotFound("Paiement introuvable")
+    if payment.project_id:
+        access.require_project(payment.project_id)
+    payments.rectify_receipt_ht(db, payment)
+    db.commit()
+    return {"receipt_file_id": payment.receipt_file_id, "original_receipt_file_id": payment.original_receipt_file_id}
+
+
 @router.get("/payments/{payment_id}/receipt")
 def payment_receipt(
-    payment_id: uuid.UUID, db: Session = Depends(get_db), access: Access = Depends(get_access)
+    payment_id: uuid.UUID, original: bool = False, db: Session = Depends(get_db), access: Access = Depends(get_access)
 ) -> Response:
     payment = db.get(Payment, payment_id)
     if payment is None or not payment.receipt_file_id:
@@ -858,7 +875,10 @@ def payment_receipt(
                 access.require_project(payment.project_id)
         else:
             access.require("finance:read")
-    return file_response(db.get(StoredFile, payment.receipt_file_id))
+    file_id = payment.original_receipt_file_id if original else payment.receipt_file_id
+    if not file_id:
+        raise NotFound("Reçu initial indisponible")
+    return file_response(db.get(StoredFile, file_id))
 
 
 @router.get("/payments/{payment_id}/proof")

@@ -237,18 +237,39 @@ def _credit_persist(db: Session, note: Any, data: bytes) -> None:
 
 # ------------------------------------------------------------------------------------------------ reçus
 def _receipt_render(db: Session, payment: Any) -> bytes:
+    from app.core.files import read_private
+    from app.modules.finance.payments import receipt_bytes
+    from app.modules.system.models import StoredFile
+
+    if payment.original_receipt_file_id:
+        return read_private(db.get(StoredFile, payment.original_receipt_file_id))
+    return receipt_bytes(db, payment)
+
+
+def _receipt_ht_render(db: Session, payment: Any) -> bytes:
+    from app.core.errors import NotFound
     from app.modules.finance.payments import receipt_bytes
 
+    if not payment.original_receipt_file_id:
+        raise NotFound("Rectificatif introuvable")
     return receipt_bytes(db, payment)
 
 
 def _receipt_persist(db: Session, payment: Any, data: bytes) -> None:
+    from app.core.errors import Conflict
     from app.modules.finance.payments import _receipt
 
+    # Éviter qu'une signature lancée avant la rectification n'écrase le nouveau reçu.
+    previous = payment.receipt_file_id
+    db.refresh(payment, attribute_names=["receipt_file_id"], with_for_update=True)
+    if payment.receipt_file_id != previous:
+        raise Conflict("Le reçu vient d’être mis à jour. Rouvrez-le avant de signer.")
     _receipt(db, payment, data, signed=True)
 
 
 def _receipt_company(db: Session, payment: Any) -> str | None:
+    if payment.original_receipt_file_id:
+        return "Reçu initial conservé. Signez le rectificatif HT."
     return None if payment.receipt_file_id else "Reçu pas encore émis (paiement non confirmé)"
 
 
@@ -427,6 +448,19 @@ SIGNABLES: dict[str, Signable] = {
             title=lambda p: p.counterparty_label or "Encaissement",
             read_perm="finance:read",
             company_block=_receipt_company,
+        ),
+        Signable(
+            kind="receipt_ht",
+            label="Reçu de paiement rectificatif HT",
+            model="app.modules.finance.models:Payment",
+            entity_type="payment",
+            render=_receipt_ht_render,
+            persist=_receipt_persist,
+            erp_link="/erp/finances/paiements/{id}",
+            reference=lambda p: f"{p.number}-HT",
+            title=lambda p: p.counterparty_label or "Encaissement",
+            read_perm="finance:read",
+            company_block=lambda db, p: None if p.original_receipt_file_id else "Rectificatif non émis",
         ),
         Signable(
             kind="payment_notice",

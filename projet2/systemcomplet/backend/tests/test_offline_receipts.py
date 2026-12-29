@@ -171,6 +171,8 @@ def test_admin_invoices_and_approves_own_offline_receipt(client: Any, db: Any) -
     approved = client.post(f"{API}/payments/{receipt.json()['id']}/approve", headers=ah)
     assert approved.status_code == 200, approved.text
     assert approved.json()["status"] == "succeeded"
+    assert approved.json()["receipt_balance"]["basis"] == "TTC"
+    assert Decimal(approved.json()["amount"]) == Decimal(invoice["total"]) == 1192500
     assert client.get(f"{API}/client-invoices/{invoice['id']}", headers=ah).json()["status"] == "paid"
 
     traced = {
@@ -228,6 +230,7 @@ def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monk
     assert response.status_code == 201, response.text
     inv = response.json()
     assert inv["quote_id"] == q["id"] and Decimal(inv["total"]) == 20000000
+    assert inv["collection_basis"] == "HT" and Decimal(inv["collection_total"]) == Decimal(inv["subtotal"])
     assert inv["lines"][0]["designation"] == "Fondations"
     after = client.get(quote_path, headers=headers).json()
     assert after["status"] == before["status"] and after["sent_at"] == before["sent_at"]
@@ -256,6 +259,8 @@ def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monk
         text = " ".join(_pdf_text(receipt.content).split())
         assert q["number"] in text and "Reste à payer" in text and "Cumul des paiements" in text, text
         assert "(rév. 1)" in text
+        assert "Total HT 20 000 000 FCFA" in text and "TTC" not in text and "TVA" not in text
+        assert client.post(pay + "/receipt/rectify-ht", headers=headers).status_code == 422
         assert ("15 000 000 FCFA" if due else "Soldé") in text, text
         detail = client.get(f"{API}{invoice}", headers=headers).json()
         assert Decimal(detail["balance_due"]) == due and detail["payments"][-1]["receipt_available"]
@@ -305,3 +310,82 @@ def test_engineer_with_signing_rights_can_sign_for_billing_without_sending(clien
     assert result.json()["quote_id"] == quote["id"]
     current = client.get(f"{API}/crm/quotes/{quote['id']}", headers=admin).json()
     assert current["status"] == "signed" and not current["sent_at"] and not current["accepted_at"]
+
+
+@pytest.mark.parametrize(("discount", "pct"), [(200000, 0), (0, 20)])
+def test_discounted_quote_uses_net_amount_only_once(client: Any, db: Any, discount: int, pct: int) -> None:
+    from tests.test_signatures import _client_org, _pdf_text, _sign
+
+    _, headers = as_role(client, db, "ADMIN")
+    org, _ = _client_org(db)
+    data = {
+        "organization_id": str(org.id),
+        "title": "Gros œuvre",
+        "tax_rate": 0,
+        "discount_amount": discount,
+        "lines": [{"designation": "Travaux", "quantity": 1, "unit_price": 1000000, "discount_pct": pct}],
+    }
+    quote = client.post(f"{API}/crm/quotes", headers=headers, json=data).json()
+    assert _sign(client, headers, "quote", quote["id"], "company").status_code == 200
+    invoice = client.post(f"{API}/client-invoices/from-quote/{quote['id']}", headers=headers).json()
+    assert invoice["collection_basis"] == "TTC" and Decimal(invoice["collection_total"]) == 800000
+    path = f"/client-invoices/{invoice['id']}"
+    assert client.post(API + path + "/validate", headers=headers).status_code == 200
+    payment = _receipt(client, headers, path + "/payments", method="cash").json()
+    assert Decimal(payment["amount"]) == 800000
+    pay = f"{API}/payments/{payment['id']}"
+    assert client.post(pay + "/approve", headers=headers).status_code == 200
+    text = " ".join(_pdf_text(client.get(pay + "/receipt", headers=headers).content).split())
+    assert "Montant TTC 800 000 FCFA" in text and "Total HT" not in text
+    assert client.post(pay + "/receipt/rectify-ht", headers=headers).status_code == 422
+
+
+def test_receipt_ht_correction_keeps_original_signature_and_historic_balance(client: Any, db: Any) -> None:
+    import uuid
+
+    from app.modules.finance import payments
+    from app.modules.finance.models import Payment
+    from tests.test_billing import _invoice, _project_and_client
+    from tests.test_signatures import _pdf_text, _sign
+
+    project, headers, org = _project_and_client(client, db)
+    inv = _invoice(client, headers, project, org, tax_rate=0)
+    path = f"/client-invoices/{inv['id']}"
+    assert client.post(API + path + "/validate", headers=headers).status_code == 200
+    first = _receipt(client, headers, path + "/payments", method="cash", amount=250000).json()
+    pay = f"{API}/payments/{first['id']}"
+    assert client.post(pay + "/approve", headers=headers).status_code == 200
+    initial = client.get(pay + "/receipt", headers=headers).content
+    assert "Total HT" in _pdf_text(initial) and "TTC" not in _pdf_text(initial)
+
+    # Reconstituer une édition antérieure, créée avant l'enregistrement de la base HT/TTC.
+    payment = db.get(Payment, uuid.UUID(first["id"]))
+    payment.receipt_balance = {k: v for k, v in payment.receipt_balance.items() if k != "basis"}
+    payments._receipt(db, payment)
+    db.commit()
+    assert _sign(client, headers, "receipt", first["id"], "company").status_code == 200
+    old = client.get(pay + "/receipt", headers=headers).content
+    assert "Montant TTC" in _pdf_text(old) and "Signé par" in _pdf_text(old)
+    assert client.get(pay, headers=headers).json()["can_rectify_ht"]
+
+    # Un paiement ultérieur ne modifie pas la situation imprimée sur le rectificatif.
+    final = _receipt(client, headers, path + "/payments", method="cash").json()
+    assert Decimal(final["amount"]) == 750000
+    assert client.post(f"{API}/payments/{final['id']}/approve", headers=headers).status_code == 200
+    url = pay + "/receipt/rectify-ht"
+    _, unauthorized = as_role(client, db, "INGENIEUR")
+    assert client.post(url, headers=unauthorized).status_code == 403
+    corrected = client.post(url, headers=headers)
+    assert corrected.status_code == 200, corrected.text
+    assert client.post(url, headers=headers).json() == corrected.json()
+    assert not client.get(pay, headers=headers).json()["can_rectify_ht"]
+    rectified = client.get(pay + "/receipt", headers=headers).content
+    text = " ".join(_pdf_text(rectified).split())
+    assert "RECTIFICATIF" in text and "Total HT 1 000 000 FCFA" in text and "TTC" not in text
+    assert "Reste à payer 750 000 FCFA" in text and "Signé par" not in text
+    assert _sign(client, headers, "receipt_ht", first["id"], "company").status_code == 200
+    assert "Signé par" in _pdf_text(client.get(pay + "/receipt", headers=headers).content)
+    assert client.get(pay + "/receipt?original=true", headers=headers).content == old
+    assert client.get(f"{API}/signatures/receipt/{first['id']}/pdf", headers=headers).content == old
+    detail = client.get(API + path, headers=headers).json()
+    assert len(detail["payments"]) == 2 and Decimal(detail["balance_due"]) == 0

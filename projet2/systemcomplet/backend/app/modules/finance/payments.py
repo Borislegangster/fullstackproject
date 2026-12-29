@@ -89,6 +89,10 @@ def _target(db: Session, target_type: str, target_id: uuid.UUID) -> Any:
 
 
 def outstanding(obj: Any) -> Decimal:
+    from app.modules.billing.models import ClientInvoice
+
+    if isinstance(obj, ClientInvoice):
+        return money(obj.balance_due)
     if isinstance(obj, FundsCall):
         return money(Decimal(obj.amount) - Decimal(obj.amount_paid))
     total = Decimal(getattr(obj, "total", None) or getattr(obj, "amount", 0) or 0)
@@ -715,8 +719,14 @@ def _allocate(db: Session, payment: Payment) -> None:
         remaining = outstanding(obj)
         if payment.direction == "in" and isinstance(obj, ClientInvoice | FundsCall) and len(payment.allocations) == 1:
             # Figer la situation du jour, y compris pour la réédition signée du reçu.
+            if isinstance(obj, ClientInvoice):
+                invoice, total = obj, obj.collection_total
+            else:
+                invoice = db.get(ClientInvoice, obj.client_invoice_id) if obj.client_invoice_id else None
+                total = obj.amount
             balance = {
-                "total": str(obj.total if isinstance(obj, ClientInvoice) else obj.amount),
+                "basis": invoice.collection_basis if invoice and invoice.collection_total == total else "TTC",
+                "total": str(total),
                 "paid": str(obj.amount_paid),
                 "credited": str(getattr(obj, "amount_credited", 0) or 0),
                 "due": str(remaining),
@@ -823,6 +833,62 @@ def _counterparty_lines(db: Session, payment: Payment) -> list[str]:
     return lines or [f"<b>{payment.counterparty_label or '—'}</b>"]
 
 
+def can_rectify_receipt_ht(db: Session, payment: Payment) -> bool:
+    """Uniquement les anciens reçus qui affichaient TTC par défaut pour une facture sans TVA ni remise."""
+    from app.modules.billing.models import ClientInvoice
+
+    balance = payment.receipt_balance
+    if (
+        payment.direction != "in"
+        or payment.status != "succeeded"
+        or not payment.receipt_file_id
+        or payment.original_receipt_file_id
+        or not balance
+        or "basis" in balance
+        or not balance.get("total")
+        or len(payment.allocations) != 1
+    ):
+        return False
+    allocation = payment.allocations[0]
+    if allocation.target_type not in ("client_invoice", "funds_call"):
+        return False
+    try:
+        target = _target(db, allocation.target_type, allocation.target_id)
+    except NotFound:
+        return False
+    if isinstance(target, FundsCall):
+        target = db.get(ClientInvoice, target.client_invoice_id) if target.client_invoice_id else None
+    return bool(
+        target
+        and target.deleted_at is None
+        and target.status != "cancelled"
+        and target.currency == payment.currency
+        and target.collection_basis == "HT"
+        and Decimal(balance["total"]) == target.subtotal == target.total
+    )
+
+
+def rectify_receipt_ht(db: Session, payment: Payment) -> None:
+    if payment.original_receipt_file_id:
+        return
+    if not can_rectify_receipt_ht(db, payment):
+        raise BusinessRuleError("Ce reçu ne peut pas faire l’objet d’un rectificatif HT.")
+    # Aucun nouvel encaissement. Conserver le fichier, le sceau et les signatures de la première édition.
+    payment.original_receipt_file_id = payment.receipt_file_id
+    payment.receipt_balance = {**(payment.receipt_balance or {}), "rectified_on": utcnow().date().isoformat()}
+    _receipt(db, payment)
+    audit.record(
+        db,
+        family="business",
+        module="payments",
+        action="RECTIFY_RECEIPT_HT",
+        resource_type="payment",
+        resource_id=payment.id,
+        project_id=payment.project_id,
+        diff={"original": str(payment.original_receipt_file_id), "rectified": str(payment.receipt_file_id)},
+    )
+
+
 def _receipt(db: Session, payment: Payment, data: bytes | None = None, *, signed: bool = False) -> None:
     """Reçu (encaissement) ou avis de paiement (décaissement) : PDF scellé conservé avec le paiement."""
     from app.core.files import store_generated
@@ -830,7 +896,7 @@ def _receipt(db: Session, payment: Payment, data: bytes | None = None, *, signed
     stored = store_generated(
         db,
         data if data is not None else receipt_bytes(db, payment),
-        filename=f"recu-{payment.number}.pdf",
+        filename=f"recu-{payment.number}-HT.pdf" if payment.original_receipt_file_id else f"recu-{payment.number}.pdf",
         mime="application/pdf",
         signature_artifact=signed,
         purpose="receipts",
@@ -859,12 +925,28 @@ def receipt_bytes(db: Session, payment: Payment) -> bytes:
     if project is not None:
         meta.append(("Projet", project_label(project)))
     totals = [("Total réglé", fmt_money(payment.amount, payment.currency))]
+    rectified = bool(payment.original_receipt_file_id)
+    kind = "receipt" if incoming else "payment_notice"
+    title = "REÇU DE PAIEMENT" if incoming else "AVIS DE PAIEMENT"
+    number = payment.number
+    issued_on = (payment.paid_at or utcnow()).date()
+    footer = "Reçu émis automatiquement après confirmation du paiement — à conserver comme justificatif."
     if incoming and (balance := payment.receipt_balance):
+        if rectified:
+            kind = "receipt_ht"
+            title = "REÇU DE PAIEMENT RECTIFICATIF"
+            number = f"{payment.number}-HT"
+            issued_on = date.fromisoformat(balance["rectified_on"])
+            meta.append(("Reçu initial", payment.number))
+            footer = "Rectification du libellé du total uniquement. Aucun paiement supplémentaire n’a été enregistré."
         if balance.get("quote"):
             meta.append(("Devis", balance["quote"]))
         meta.append(("Situation", "Soldé" if Decimal(balance["due"]) == 0 else "Versement partiel"))
         totals = [
-            ("Montant TTC", fmt_money(Decimal(balance["total"]), payment.currency)),
+            (
+                "Total HT" if rectified or balance.get("basis") == "HT" else "Montant TTC",
+                fmt_money(Decimal(balance["total"]), payment.currency),
+            ),
             ("Versement reçu", fmt_money(payment.amount, payment.currency)),
             ("Cumul des paiements", fmt_money(Decimal(balance["paid"]), payment.currency)),
         ]
@@ -873,9 +955,9 @@ def receipt_bytes(db: Session, payment: Payment) -> bytes:
         totals.append(("Reste à payer", fmt_money(Decimal(balance["due"]), payment.currency)))
     party = ("Reçu de" if incoming else "Bénéficiaire", _counterparty_lines(db, payment))
     doc = PdfDocument(
-        title="REÇU DE PAIEMENT" if incoming else "AVIS DE PAIEMENT",
-        number=payment.number,
-        issued_on=(payment.paid_at or utcnow()).date(),
+        title=title,
+        number=number,
+        issued_on=issued_on,
         parties=[party, company_party()] if incoming else [company_party("Payeur"), party],
         meta=meta,
         columns=["Pièce réglée", "Montant"],
@@ -885,15 +967,15 @@ def receipt_bytes(db: Session, payment: Payment) -> bytes:
         amount_words=amount_in_words(payment.amount, payment.currency),
         amount_words_label="Reçu la somme de" if incoming else "Payé la somme de",
         signature_blocks=["Pour GLOBUS ENGINEERING — le Service financier"],
-        footer_note="Reçu émis automatiquement après confirmation du paiement — à conserver comme justificatif.",
+        footer_note=footer,
     )
     return sealed_pdf(
         db,
         doc,
-        kind="receipt" if incoming else "payment_notice",
+        kind=kind,
         entity_type="payment",
         entity_id=payment.id,
-        reference=payment.number,
+        reference=number,
         title=doc.title.capitalize(),
         issued_on=doc.issued_on,
         amount=payment.amount,

@@ -7,8 +7,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Date, ForeignKey, Numeric, UniqueConstraint, Uuid, func
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import Date, ForeignKey, Numeric, UniqueConstraint, Uuid, func, or_, select
+from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from app.core.database import (
     Base,
@@ -25,6 +25,7 @@ from app.core.database import (
     text_col,
 )
 from app.core.utils import utcnow
+from app.modules.crm.models import Quote, QuoteLine
 
 
 class ClientInvoice(UUIDPk, Timestamps, SoftDelete, Base):
@@ -64,11 +65,38 @@ class ClientInvoice(UUIDPk, Timestamps, SoftDelete, Base):
         cascade="all, delete-orphan", lazy="selectin", order_by="ClientInvoiceLine.sort_order"
     )
 
+    # La conversion d'un devis remisé crée une ligne nette : les remises ne sont plus
+    # visibles dans les lignes de facture. Contrôler aussi les lignes du devis source.
+    quote_has_tax_or_discount: Mapped[bool] = column_property(
+        select(Quote.id)
+        .where(
+            Quote.id == quote_id,
+            or_(
+                Quote.tax_rate != 0,
+                Quote.tax_amount != 0,
+                Quote.discount_amount != 0,
+                Quote.lines.any(QuoteLine.discount_pct != 0),
+            ),
+        )
+        .correlate_except(Quote)
+        .exists()
+    )
+
+    @property
+    def collection_basis(self) -> str:
+        if not self.tax_rate and not self.tax_amount and not self.quote_has_tax_or_discount:
+            return "HT"
+        return "TTC"
+
+    @property
+    def collection_total(self) -> Decimal:
+        if self.collection_basis == "HT" and self.subtotal is not None:
+            return self.subtotal
+        return self.total or Decimal("0")
+
     @property
     def balance_due(self) -> Decimal:
-        return (
-            (self.total or Decimal("0")) - (self.amount_paid or Decimal("0")) - (self.amount_credited or Decimal("0"))
-        )
+        return self.collection_total - (self.amount_paid or Decimal("0")) - (self.amount_credited or Decimal("0"))
 
 
 class ClientInvoiceLine(UUIDPk, Base):

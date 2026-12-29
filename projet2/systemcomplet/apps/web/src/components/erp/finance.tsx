@@ -346,6 +346,7 @@ export function PaymentDetail({ id }: { id: string }) {
   const payment = useApi<Row>(`/payments/${id}`);
   const [executing, setExecuting] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [rectifying, setRectifying] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [blocked, setBlocked] = useState<{ id: string; kind: string; description: string }[] | null>(null);
@@ -378,8 +379,16 @@ export function PaymentDetail({ id }: { id: string }) {
             <StatusBadge status={p.status} />
             {p.receipt_file_id ? (
               <a href={apiUrl(`/payments/${id}/receipt`)} target="_blank" rel="noopener noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-brand-700 ring-1 ring-brand-200 hover:bg-brand-50">
-                <Download className="h-3.5 w-3.5" /> Reçu
+                <Download className="h-3.5 w-3.5" /> {p.original_receipt_file_id ? "Reçu rectificatif HT" : "Reçu"}
               </a>
+            ) : null}
+            {p.original_receipt_file_id ? (
+              <a href={apiUrl(`/payments/${id}/receipt?original=true`)} target="_blank" rel="noopener noreferrer" className="text-sm text-brand-700 hover:underline">
+                Reçu initial
+              </a>
+            ) : null}
+            {p.can_rectify_ht ? (
+              <Button size="sm" variant="secondary" onClick={() => setRectifying(true)}>Émettre un rectificatif HT</Button>
             ) : null}
             {p.proof_file_id ? (
               <a href={apiUrl(`/payments/${id}/proof`)} target="_blank" rel="noopener noreferrer" className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-white px-3 text-xs font-semibold text-brand-700 ring-1 ring-brand-200 hover:bg-brand-50">
@@ -423,7 +432,22 @@ export function PaymentDetail({ id }: { id: string }) {
             ) : null}
           </div>
         }
-      />      {p.receipt_file_id && can("signatures:company") ? <SignaturePanel kind={p.direction === "in" ? "receipt" : "payment_notice"} entityId={id} /> : null}
+      />
+      <ConfirmDialog
+        open={rectifying}
+        onClose={() => setRectifying(false)}
+        title="Émettre un rectificatif HT"
+        text="Le reçu indiquera « Total HT ». Le montant encaissé et le solde d’origine resteront identiques. La signature du reçu initial est conservée sur l’original. Vous pourrez signer le rectificatif séparément."
+        confirmLabel="Émettre le rectificatif"
+        onConfirm={async () => {
+          await api(`/payments/${id}/receipt/rectify-ht`, { method: "POST" });
+          await payment.reload();
+          toast.success("Reçu rectificatif HT disponible");
+        }}
+      />
+      {p.receipt_file_id && can("signatures:company") ? (
+        <SignaturePanel key={p.receipt_file_id} kind={p.original_receipt_file_id ? "receipt_ht" : p.direction === "in" ? "receipt" : "payment_notice"} entityId={id} />
+      ) : null}
 
       {awaitingOffline ? (
         <Alert tone="warning" title="Encaissement à vérifier">
