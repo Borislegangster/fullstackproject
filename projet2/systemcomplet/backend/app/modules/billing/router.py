@@ -26,7 +26,7 @@ from app.core.idempotency import Idempotency, idempotency
 from app.core.numbering import next_number
 from app.core.pagination import PageParams, paginate
 from app.core.utils import jsonable
-from app.modules.billing import lifecycle, service
+from app.modules.billing import lifecycle, quote_invoices, service
 from app.modules.billing.models import (
     ClientInvoice,
     ClientInvoiceLine,
@@ -118,34 +118,43 @@ def create_invoice(
     return _create_invoice(data, db, access)
 
 
+@router.get("/client-invoices/billable-quotes")
+def list_billable_quotes(
+    params: PageParams = Depends(), db: Session = Depends(get_db), access: Access = Depends(get_access)
+) -> dict[str, Any]:
+    """Sélectionner la révision à facturer, sans proposer les brouillons non signés ni les doublons."""
+    from app.modules.crm.models import Quote
+
+    access.require("crm:read")
+    access.require("billing:write")
+    stmt = access.filter_by_project(quote_invoices.billable_quotes(), Quote.project_id)
+    return paginate(
+        db,
+        stmt,
+        params,
+        default_sort=Quote.created_at.desc(),
+        search_columns=[Quote.number, Quote.title],
+        transform=lambda q: jsonable(
+            {
+                "id": q.id,
+                "number": q.number,
+                "revision": q.revision,
+                "title": q.title,
+                "currency": q.currency,
+                "total": q.total,
+                "status": q.status,
+            }
+        ),
+    )
+
+
 @router.post("/client-invoices/from-quote/{quote_id}", status_code=201)
 def invoice_from_quote(
     quote_id: uuid.UUID, db: Session = Depends(get_db), access: Access = Depends(get_access)
 ) -> dict[str, Any]:
-    from app.modules.crm.models import Quote
-    from app.modules.crm.service import quote_pdf
-
     access.require("crm:read")
     access.require("billing:write")
-    quote = db.scalar(select(Quote).where(Quote.id == quote_id, Quote.deleted_at.is_(None)).with_for_update())
-    if not quote:
-        raise NotFound("Devis introuvable")
-    _require_project_finance(access, quote.project_id, "billing:write")
-    if quote.status not in ("signed", "sent", "viewed", "accepted") or quote.total <= 0:
-        raise BusinessRuleError("Sélectionnez un devis signé, envoyé ou accepté avec un montant positif.")
-    if not quote.organization_id and not quote.project_id:
-        raise BusinessRuleError("Associez le devis à un client ou à un projet avant de facturer.")
-    existing = db.scalar(
-        select(ClientInvoice)
-        .join(Quote, Quote.id == ClientInvoice.quote_id)
-        .where(Quote.number == quote.number, ClientInvoice.status != "cancelled", ClientInvoice.deleted_at.is_(None))
-    )
-    if existing:
-        raise BusinessRuleError(
-            f"Ce devis a déjà une facture ({existing.number}). Ouvrez-la pour enregistrer le règlement."
-        )
-    if quote.status == "signed":
-        quote_pdf(db, quote, require_company_signature=True)
+    quote = quote_invoices.for_invoice(db, access, quote_id)
     ref = f"Devis {quote.number} rév. {quote.revision}"
     # Conserver les lignes, sauf remise nécessitant une ligne nette pour éviter un écart d'arrondi.
     if quote.discount_amount or any(line.discount_pct for line in quote.lines):
@@ -212,7 +221,7 @@ def _create_invoice(
         resource_type="client_invoice",
         resource_id=invoice.id,
         project_id=invoice.project_id,
-        diff={"total": str(invoice.total)},
+        diff={"total": str(invoice.total), **({"quote_id": str(quote_id)} if quote_id else {})},
     )
     db.commit()
     return _client_invoice_out(invoice)

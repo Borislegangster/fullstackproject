@@ -109,7 +109,8 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
   const { can } = useAuth();
   const toast = useToast();
   const [fromQuote, setFromQuote] = useState(false);
-  const [quoteId, setQuoteId] = useState<string | null>(null);
+  const [quote, setQuote] = useState<Row | null>(null);
+  const quoteId = quote?.id;
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   async function createFromQuote() {
@@ -118,7 +119,7 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
     try {
       const invoice = await api<Row>(`/client-invoices/from-quote/${quoteId}`, { method: "POST" });
       setFromQuote(false);
-      setQuoteId(null);
+      setQuote(null);
       refresh((n) => n + 1);
       toast.success(`Facture ${invoice.number} créée`, "Validez la proforma avant de saisir le premier encaissement.");
     } catch (error) {
@@ -136,18 +137,34 @@ export function ClientInvoicesList({ projectId }: { projectId?: string }) {
         toolbar: !projectId && can("billing:write") && can("crm:read") ? (
           <>
             <Button variant="secondary" onClick={() => setFromQuote(true)}>Facturer un devis</Button>
-            <Modal open={fromQuote} onClose={() => { if (!busy) { setFromQuote(false); setQuoteId(null); } }} title="Facturer un devis CRM">
+            <Modal open={fromQuote} onClose={() => { if (!busy) { setFromQuote(false); setQuote(null); } }} title="Facturer un devis CRM">
               <div className="space-y-4">
-                <Field label="Devis signé, envoyé ou accepté">
-                  <RefSelect source={{ path: "/crm/quotes", paginated: true, searchable: true, label: (q) => `${q.number} rév. ${q.revision} · ${q.title} · ${money(q.total, q.currency)} · ${optionLabel(q.status)}` }} value={quoteId} onChange={setQuoteId} />
+                <Field label="Devis à facturer" help="La signature de GLOBUS suffit. Vous pouvez facturer avant l’envoi au client.">
+                  <RefSelect
+                    source={{
+                      path: "/client-invoices/billable-quotes",
+                      paginated: true,
+                      searchable: true,
+                      label: (q) => `${q.number} rév. ${q.revision} · ${money(q.total, q.currency)} · ${q.title}`,
+                      sublabel: (q) => ["signed", "superseded", "draft"].includes(q.status) ? "Signé par GLOBUS" : optionLabel(q.status),
+                    }}
+                    value={quoteId}
+                    onChange={(_, row) => setQuote(row ?? null)}
+                    placeholder="Rechercher par numéro ou par objet"
+                  />
                 </Field>
-                <p className="text-sm text-muted">Une facture reprend le montant total du devis. Enregistrez chaque avance ou échéance sur cette facture. Après approbation, son reçu indique le cumul et le reste à payer.</p>
+                {quote?.status === "superseded" ? (
+                  <Alert tone="info" title={`Révision ${quote.revision} signée par GLOBUS`}>
+                    La facture reprendra cette version pour un total de {money(quote.total, quote.currency)}. La révision suivante est encore en brouillon.
+                  </Alert>
+                ) : null}
+                <p className="text-sm text-muted">Après validation de la facture, choisissez « Enregistrer un encaissement » pour saisir l’avance. Le reçu sera disponible après approbation du paiement.</p>
                 <Button loading={busy} disabled={!quoteId || busy} onClick={() => void createFromQuote()}>Créer la proforma</Button>
               </div>
             </Modal>
           </>
         ) : undefined,
-        subtitle: "Proforma (brouillon) → validation par une autre personne (facture définitive, PDF et QR) → envoi → règlement → facture d'avoir éventuelle.",
+        subtitle: "Validez la proforma pour obtenir la facture définitive. Vous pouvez ensuite enregistrer une avance ou un règlement, même avant l’envoi au client.",
         path: "/client-invoices",
         query: { project_id: projectId },
         exportDataset: "client_invoices",
