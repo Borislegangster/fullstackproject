@@ -150,7 +150,7 @@ function SealedView({ r }: { r: VerifyResult }) {
         <div className="rounded-2xl bg-white p-8 text-center shadow-[var(--shadow-card)] ring-1 ring-line">
           {revoked ? <XCircle className="mx-auto h-14 w-14 text-red-600" /> : <BadgeCheck className="mx-auto h-14 w-14 text-emerald-600" />}
           <p className="mt-3 text-xs font-semibold uppercase tracking-[0.2em] text-brand-500">{r.kind_label ?? "Document GLOBUS"}</p>
-          <h1 className="mt-2 text-2xl font-bold text-brand-800">{revoked ? "Document annulé : il n'est plus valable" : "Document authentique"}</h1>
+          <h1 className="mt-2 text-2xl font-bold text-brand-800">{r.status === "superseded" ? "Édition remplacée" : revoked ? "Document annulé : il n'est plus valable" : "Document authentique"}</h1>
           <dl className="mt-6 space-y-3 text-left text-sm">
             <Row label="Nature" value={r.kind_label} />
             <Row label="Numéro" value={r.number} />

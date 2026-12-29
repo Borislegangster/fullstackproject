@@ -122,3 +122,48 @@ def test_change_preserves_signed_editions_and_balance(client: Any, db: Any, ht: 
     remaining = _receipt(client, h, invoice + "/payments", method="cash").json()
     assert Decimal(remaining["amount"]) == 15000000
     assert str(db.get(Payment, uuid.UUID(remaining["id"])).counterparty_id) == change["organization_id"]
+
+
+def test_organization_permissions_previous_link_and_proforma(client: Any, db: Any) -> None:
+    h, q, i, change, body = _setup(client, db)
+    quote = f"{API}/crm/quotes/{q}"
+    invoice = f"{API}/client-invoices/{i}"
+    url = quote + "/organization"
+    _, engineer = as_role(client, db, "INGENIEUR")
+    assert client.patch(url, headers=engineer, json=change).status_code == 403
+    assert client.patch(url, headers=h, json={**change, "total": 1}).status_code == 422
+    assert client.patch(url, headers=h, json={**change, "contact_id": body["contact_id"]}).status_code == 422
+    assert client.patch(url, headers=h, json={**change, "organization_id": str(uuid.uuid4())}).status_code == 404
+    sent = client.post(quote + "/send", headers=h).json()
+    token = sent["public_url"].rsplit("/", 1)[-1]
+    public = f"{API}/public/quotes/{token}"
+    assert client.get(public).status_code == 200
+    assert _sign(client, h, "proforma", i, "company").status_code == 200
+    before = client.get(quote + "/pdf", headers=h).content
+    result = client.patch(url, headers=h, json={**change, "contact_id": None})
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert data["contact_id"] is None and not data["has_contact_email"]
+    assert client.get(public + "/pdf").status_code == 404
+    assert client.post(public + "/otp").status_code == 404
+    history = data["organization_change"]["history"]
+    assert len(history) == 2
+    archived = [quote + f"/archives/{a['id']}/pdf" for a in history]
+    assert before in [client.get(path, headers=h).content for path in archived]
+    assert client.get(archived[0], headers=engineer).status_code == 404
+    new = _pdf_text(client.get(invoice + "/pdf", headers=h).content)
+    assert "SCI Horizon" in new and "Signé par" not in new and "PROFORMA" in new
+    # Revenir à la première organisation ne doit jamais réactiver sa signature.
+    back = client.patch(
+        url,
+        headers=h,
+        json={
+            "organization_id": body["organization_id"],
+            "previous_organization_id": change["organization_id"],
+            "contact_id": body["contact_id"],
+        },
+    )
+    assert back.status_code == 200, back.text
+    assert "Signé par" not in _pdf_text(client.get(quote + "/pdf", headers=h).content)
+    assert "Signé par" not in _pdf_text(client.get(invoice + "/pdf", headers=h).content)
+    assert _sign(client, h, "quote", q, "company").status_code == 200
