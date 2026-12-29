@@ -49,6 +49,9 @@ def _document(db: Session, kind: str, entity_id: uuid.UUID) -> tuple[registry.Si
     entity = signable.load(db, entity_id)
     if entity is None:
         raise NotFound("Document introuvable")
+    if kind in {"quote", "proforma", "invoice", "receipt", "receipt_ht"}:
+        # Sérialiser lecture du sceau, OTP et signature avec une réédition pour un autre client.
+        db.refresh(entity, with_for_update=True)
     return signable, entity
 
 
@@ -79,6 +82,7 @@ def list_documents(
         and_(
             Signature.entity_type == DocumentSeal.kind,
             Signature.entity_id == DocumentSeal.entity_id,
+            Signature.archive_id.is_(None),
             Signature.party == COMPANY,
             Signature.signed_hash == DocumentSeal.content_hash,
         )

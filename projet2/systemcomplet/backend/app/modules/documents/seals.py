@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import random_token
 from app.core.utils import jsonable, utcnow
-from app.modules.documents.models import DocumentSeal, Signature
+from app.modules.documents.models import DocumentSeal, QuoteDocumentArchive, Signature
 
 KIND_LABELS = {
     "invoice": "Facture",
@@ -96,7 +96,12 @@ def signatures_of(db: Session, *, kind: str, entity_id: uuid.UUID) -> list[Signa
     return list(
         db.execute(
             select(Signature)
-            .where(Signature.entity_type == kind, Signature.entity_id == entity_id, Signature.party.is_not(None))
+            .where(
+                Signature.entity_type == kind,
+                Signature.entity_id == entity_id,
+                Signature.party.is_not(None),
+                Signature.archive_id.is_(None),
+            )
             .order_by(Signature.signed_at.desc())
         ).scalars()
     )
@@ -175,7 +180,20 @@ def _status(db: Session, row: DocumentSeal) -> str | None:
 def public_payload(db: Session, token: str) -> dict[str, Any] | None:
     row = db.execute(select(DocumentSeal).where(DocumentSeal.token == token)).scalar_one_or_none()
     if row is None:
-        return None
+        # Un ancien QR identifie uniquement son édition, jamais le nouveau destinataire.
+        archive = db.scalar(
+            select(QuoteDocumentArchive).where(
+                (QuoteDocumentArchive.token == token) | (QuoteDocumentArchive.invoice_token == token)
+            )
+        )
+        if archive is None:
+            return None
+        return {
+            **archive.verification,
+            "revoked": True,
+            "status": "superseded",
+            "note": "Cette édition a été remplacée. Demandez la dernière édition à GLOBUS.",
+        }
     status = _status(db, row)
     note = NOTES.get(row.kind)
     if row.kind == "proforma" and status and status not in ("draft", "cancelled"):

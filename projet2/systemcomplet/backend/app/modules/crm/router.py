@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core import audit
+from app.core.access import Access, get_access
 from app.core.config import settings
 from app.core.context import get_context
 from app.core.crud import make_crud_router, serialize
@@ -30,7 +31,7 @@ from app.core.pagination import PageParams, paginate
 from app.core.ratelimit import rate_limit
 from app.core.security import generate_numeric_code, random_token, sha256_hex
 from app.core.utils import clean_phone, jsonable, utcnow
-from app.modules.crm import service
+from app.modules.crm import quote_organization, service
 from app.modules.crm.models import (
     AssignmentRule,
     Contact,
@@ -305,7 +306,7 @@ def public_estimate(
 # ---------------------------------------------------------------------------- devis en ligne
 def _quote_by_token(db: Session, token: str) -> Quote:
     quote = db.execute(
-        select(Quote).where(Quote.public_token_hash == sha256_hex(token), Quote.deleted_at.is_(None))
+        select(Quote).where(Quote.public_token_hash == sha256_hex(token), Quote.deleted_at.is_(None)).with_for_update()
     ).scalar_one_or_none()
     if quote is None:
         raise NotFound("Devis introuvable ou lien expiré")
@@ -1029,11 +1030,47 @@ def _get_quote(db: Session, quote_id: uuid.UUID) -> Quote:
 
 @router.get("/quotes/{quote_id}")
 def get_quote(
-    quote_id: uuid.UUID, principal: Principal = Depends(require("crm:read")), db: Session = Depends(get_db)
+    quote_id: uuid.UUID, access: Access = Depends(get_access), db: Session = Depends(get_db)
 ) -> dict[str, Any]:
+    access.require("crm:read")
     quote = _get_quote(db, quote_id)
     contact = db.get(Contact, quote.contact_id) if quote.contact_id else None
-    return {**_quote_out(quote), "has_contact_email": bool(contact and contact.email)}
+    return {
+        **_quote_out(quote),
+        "has_contact_email": bool(contact and contact.email),
+        **quote_organization.detail(db, access, quote),
+    }
+
+
+class QuoteOrganizationIn(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    organization_id: uuid.UUID
+    previous_organization_id: uuid.UUID | None
+    contact_id: uuid.UUID | None = None
+
+
+@router.patch("/quotes/{quote_id}/organization")
+def change_quote_organization(
+    quote_id: uuid.UUID, data: QuoteOrganizationIn, access: Access = Depends(get_access), db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    quote = _get_quote(db, quote_id)
+    quote_organization.change(db, access, quote, **data.model_dump())
+    db.commit()
+    return get_quote(quote_id, access, db)
+
+
+@router.get("/quotes/{quote_id}/archives/{archive_id}/pdf")
+def archived_quote_document(
+    quote_id: uuid.UUID, archive_id: uuid.UUID, access: Access = Depends(get_access), db: Session = Depends(get_db)
+) -> Response:
+    from app.modules.documents.models import QuoteDocumentArchive
+
+    quote = _get_quote(db, quote_id)
+    archive = db.get(QuoteDocumentArchive, archive_id)
+    if not quote_organization.can_manage(access, quote) or not archive or archive.quote_id != quote.id:
+        raise NotFound("Édition introuvable")
+    return file_response(db.get(StoredFile, archive.file_id))
 
 
 @router.put("/quotes/{quote_id}")
@@ -1044,16 +1081,17 @@ def update_quote(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     quote = _get_quote(db, quote_id)
-    from app.modules.billing.models import ClientInvoice
-
     db.refresh(quote, with_for_update=True)
-    if quote.status not in ("draft", "signed") or db.scalar(
-        select(ClientInvoice.id).where(
-            ClientInvoice.quote_id == quote.id, ClientInvoice.status != "cancelled", ClientInvoice.deleted_at.is_(None)
+    if db.scalar(quote_organization.invoices_for(quote).exists().select()):
+        raise BusinessRuleError(
+            "Devis facturé. Utilisez « Modifier l’organisation » pour changer le client.", code="QUOTE_LOCKED"
         )
-    ):
-        raise BusinessRuleError("Ce devis est déjà diffusé ou facturé. Créez une révision.", code="QUOTE_LOCKED")
+    if quote.status not in ("draft", "signed"):
+        raise BusinessRuleError("Ce devis est déjà diffusé. Créez une révision.", code="QUOTE_LOCKED")
     was_signed = quote.status == "signed"
+    quote.pdf_file_id = (
+        None  # Une édition stockée avant l'annulation d'une facture ne doit pas masquer les changements.
+    )
     for key, value in data.model_dump(exclude={"lines"}).items():
         setattr(quote, key, value)
     quote.lines.clear()
@@ -1099,6 +1137,7 @@ def send_quote(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     quote = _get_quote(db, quote_id)
+    db.refresh(quote, with_for_update=True)
     token, queued = service.send_quote(
         db, quote, user_id=principal.id, delivery_email=data.delivery_email if data else None
     )

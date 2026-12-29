@@ -36,6 +36,7 @@ def _company_signature() -> Select[Any]:
         .where(
             Signature.entity_type == "quote",
             Signature.entity_id == Quote.id,
+            Signature.archive_id.is_(None),
             Signature.party == "company",
             DocumentSeal.kind == "quote",
             DocumentSeal.entity_type == "quote",
