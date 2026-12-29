@@ -180,6 +180,7 @@ class Payment(UUIDPk, Timestamps, Base):
     __tablename__ = "payments"
 
     receipt_balance: Mapped[dict[str, Any] | None] = json_col(None, nullable=True)
+    original_receipt_file_id: Mapped[uuid.UUID | None] = fk("stored_files.id", index=False, ondelete="RESTRICT")
     __table_args__ = (Index("ix_payments_counterparty", "counterparty_type", "counterparty_id"),)
 
     number: Mapped[str] = str_col(40, nullable=False, unique=True)
