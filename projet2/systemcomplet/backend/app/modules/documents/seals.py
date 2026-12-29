@@ -24,7 +24,7 @@ KIND_LABELS = {
     "invoice": "Facture",
     "contract": "Contrat",
     "receipt": "Reçu de paiement",
-    "receipt_ht": "Reçu de paiement rectificatif HT",
+    "receipt_ht": "Reçu de paiement",
     "payment_notice": "Avis de paiement",
     "quote": "Devis",
     "proforma": "Facture proforma",

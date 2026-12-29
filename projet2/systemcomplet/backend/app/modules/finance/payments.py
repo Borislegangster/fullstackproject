@@ -872,7 +872,7 @@ def rectify_receipt_ht(db: Session, payment: Payment) -> None:
     if payment.original_receipt_file_id:
         return
     if not can_rectify_receipt_ht(db, payment):
-        raise BusinessRuleError("Ce reçu ne peut pas faire l’objet d’un rectificatif HT.")
+        raise BusinessRuleError("Ce reçu ne peut pas être réédité en HT.")
     # Aucun nouvel encaissement. Conserver le fichier, le sceau et les signatures de la première édition.
     payment.original_receipt_file_id = payment.receipt_file_id
     payment.receipt_balance = {**(payment.receipt_balance or {}), "rectified_on": utcnow().date().isoformat()}
@@ -934,11 +934,9 @@ def receipt_bytes(db: Session, payment: Payment) -> bytes:
     if incoming and (balance := payment.receipt_balance):
         if rectified:
             kind = "receipt_ht"
-            title = "REÇU DE PAIEMENT RECTIFICATIF"
             number = f"{payment.number}-HT"
             issued_on = date.fromisoformat(balance["rectified_on"])
-            meta.append(("Reçu initial", payment.number))
-            footer = "Rectification du libellé du total uniquement. Aucun paiement supplémentaire n’a été enregistré."
+            footer = "Conservez ce reçu comme justificatif de paiement."
         if balance.get("quote"):
             meta.append(("Devis", balance["quote"]))
         meta.append(("Situation", "Soldé" if Decimal(balance["due"]) == 0 else "Versement partiel"))

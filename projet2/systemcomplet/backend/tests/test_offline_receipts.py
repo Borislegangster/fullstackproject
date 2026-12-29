@@ -381,10 +381,18 @@ def test_receipt_ht_correction_keeps_original_signature_and_historic_balance(cli
     assert not client.get(pay, headers=headers).json()["can_rectify_ht"]
     rectified = client.get(pay + "/receipt", headers=headers).content
     text = " ".join(_pdf_text(rectified).split())
-    assert "RECTIFICATIF" in text and "Total HT 1 000 000 FCFA" in text and "TTC" not in text
+    assert "REÇU DE PAIEMENT" in text and "Total HT 1 000 000 FCFA" in text and "TTC" not in text
+    assert "rectific" not in text.casefold() and "Reçu initial" not in text
     assert "Reste à payer 750 000 FCFA" in text and "Signé par" not in text
     assert _sign(client, headers, "receipt_ht", first["id"], "company").status_code == 200
-    assert "Signé par" in _pdf_text(client.get(pay + "/receipt", headers=headers).content)
+    signed_pdf = client.get(pay + "/receipt", headers=headers).content
+    signed_text = " ".join(_pdf_text(signed_pdf).split())
+    assert "Signé par" in signed_text and "REÇU DE PAIEMENT" in signed_text
+    assert "rectific" not in signed_text.casefold() and "Reçu initial" not in signed_text
+    state = client.get(f"{API}/signatures/receipt_ht/{first['id']}", headers=headers).json()
+    token = state["verify_url"].rsplit("/", 1)[-1]
+    verification = client.get(f"{API}/public/verify/{token}").json()
+    assert state["kind_label"] == verification["kind_label"] == verification["title"] == "Reçu de paiement"
     assert client.get(pay + "/receipt?original=true", headers=headers).content == old
     assert client.get(f"{API}/signatures/receipt/{first['id']}/pdf", headers=headers).content == old
     detail = client.get(API + path, headers=headers).json()

@@ -38,7 +38,7 @@ const KINDS = [
   { value: "proforma", label: "Factures proforma" },
   { value: "credit_note", label: "Factures d'avoir" },
   { value: "receipt", label: "Reçus de paiement" },
-  { value: "receipt_ht", label: "Reçus rectificatifs HT" },
+  { value: "receipt_ht", label: "Reçus réédités en HT" },
   { value: "payment_notice", label: "Avis de paiement" },
   { value: "purchase_order", label: "Bons de commande" },
   { value: "subcontract", label: "Marchés de sous-traitance" },
