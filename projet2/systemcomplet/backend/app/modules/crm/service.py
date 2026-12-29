@@ -759,7 +759,8 @@ def normalize_schedule(quote: Quote) -> None:
     quote.payment_schedule = steps
 
 
-def quote_pdf(db: Session, quote: Quote, *, require_company_signature: bool = False) -> bytes:
+def quote_document(db: Session, quote: Quote) -> tuple[Any, str | None]:
+    """Prépare le contenu du devis et le nom du client sans réémettre le PDF ni modifier son sceau."""
     from app.core.pdf import (
         PdfDocument,
         amount_in_words,
@@ -769,7 +770,6 @@ def quote_pdf(db: Session, quote: Quote, *, require_company_signature: bool = Fa
         fmt_qty,
         organization_lines,
     )
-    from app.modules.documents.seals import sealed_pdf
 
     org = db.get(Organization, quote.organization_id) if quote.organization_id else None
     contact = db.get(Contact, quote.contact_id) if quote.contact_id else None
@@ -844,6 +844,13 @@ def quote_pdf(db: Session, quote: Quote, *, require_company_signature: bool = Fa
         amount_words_label="Arrêté le présent devis à la somme de",
         footer_note=f"Devis valable jusqu'au {fmt_date(quote.valid_until)} — acceptation en ligne depuis le lien reçu.",
     )
+    return doc, org.name if org else person
+
+
+def quote_pdf(db: Session, quote: Quote, *, require_company_signature: bool = False) -> bytes:
+    from app.modules.documents.seals import sealed_pdf
+
+    doc, party = quote_document(db, quote)
     pdf = sealed_pdf(
         db,
         doc,
@@ -855,7 +862,7 @@ def quote_pdf(db: Session, quote: Quote, *, require_company_signature: bool = Fa
         issued_on=doc.issued_on,
         amount=quote.total,
         currency=quote.currency,
-        party=(org.name if org else person),
+        party=party,
     )
     if require_company_signature and "company" not in doc.signatures:
         raise BusinessRuleError(

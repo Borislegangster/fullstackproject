@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 
 from tests.conftest import as_role, drain_outbox
@@ -179,7 +180,8 @@ def test_admin_invoices_and_approves_own_offline_receipt(client: Any, db: Any) -
     assert {invoice["id"], receipt.json()["id"]} <= traced
 
 
-def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monkeypatch: Any) -> None:
+@pytest.mark.parametrize("scenario", ["signed", "signed_then_revised", "sent_then_revised"])
+def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monkeypatch: Any, scenario: str) -> None:
     from unittest.mock import Mock
 
     from botocore.exceptions import ClientError
@@ -201,6 +203,7 @@ def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monk
         "organization_id": str(org.id),
         "contact_id": str(contact.id),
         "title": "Fondations",
+        "valid_until": (date.today() - timedelta(days=1)).isoformat(),
         "nature": "travaux",
         "tax_rate": 0,
         "lines": [{"designation": "Fondations", "unit": "u", "quantity": 1, "unit_price": 20000000}],
@@ -209,11 +212,27 @@ def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monk
     path = f"{API}/client-invoices/from-quote/{q['id']}"
     assert client.post(path, headers=headers).status_code == 422
     assert _sign(client, headers, "quote", q["id"], "company").status_code == 200
+    quote_path = f"{API}/crm/quotes/{q['id']}"
+    options = f"{API}/client-invoices/billable-quotes"
+    if scenario == "sent_then_revised":
+        assert client.post(quote_path + "/send", headers=headers).status_code == 200
+    if scenario != "signed":
+        draft = client.post(quote_path + "/revise", headers=headers).json()
+        assert draft["status"] == "draft"
+        rejected = client.post(f"{API}/client-invoices/from-quote/{draft['id']}", headers=headers)
+        assert rejected.status_code == 422 and rejected.json()["error"]["code"] == "QUOTE_SIGNATURE_REQUIRED"
+    choices = client.get(options, headers=headers, params={"q": q["number"]}).json()["items"]
+    assert [row["id"] for row in choices] == [q["id"]]
+    before = client.get(quote_path, headers=headers).json()
     response = client.post(path, headers=headers)
     assert response.status_code == 201, response.text
     inv = response.json()
     assert inv["quote_id"] == q["id"] and Decimal(inv["total"]) == 20000000
     assert inv["lines"][0]["designation"] == "Fondations"
+    after = client.get(quote_path, headers=headers).json()
+    assert after["status"] == before["status"] and after["sent_at"] == before["sent_at"]
+    assert not after["accepted_at"]
+    assert not client.get(options, headers=headers, params={"q": q["number"]}).json()["items"]
     assert (
         client.patch(f"{API}/client-invoices/{inv['id']}", headers=headers, json={"title": "Autre"}).status_code == 422
     )
@@ -236,6 +255,7 @@ def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monk
         receipt = client.get(pay + "/receipt", headers=headers)
         text = " ".join(_pdf_text(receipt.content).split())
         assert q["number"] in text and "Reste à payer" in text and "Cumul des paiements" in text, text
+        assert "(rév. 1)" in text
         assert ("15 000 000 FCFA" if due else "Soldé") in text, text
         detail = client.get(f"{API}{invoice}", headers=headers).json()
         assert Decimal(detail["balance_due"]) == due and detail["payments"][-1]["receipt_available"]
@@ -244,3 +264,44 @@ def test_quote_invoice_advance_and_balance_s3_failure(client: Any, db: Any, monk
             original = receipt.content
         else:
             assert client.get(first + "/receipt", headers=headers).content == original
+
+
+def test_billing_uses_latest_signed_revision_and_rechecks_signature(client: Any, db: Any) -> None:
+    from tests.test_signatures import _client_org, _quote, _sign
+
+    _, headers = as_role(client, db, "ADMIN")
+    org, contact = _client_org(db)
+    original = _quote(client, headers, org, contact)
+    assert _sign(client, headers, "quote", original["id"], "company").status_code == 200
+    newer = client.post(f"{API}/crm/quotes/{original['id']}/revise", headers=headers).json()
+    assert _sign(client, headers, "quote", newer["id"], "company").status_code == 200
+    path = f"{API}/client-invoices/from-quote"
+    options = client.get(f"{API}/client-invoices/billable-quotes", headers=headers, params={"q": original["number"]})
+    assert [row["id"] for row in options.json()["items"]] == [newer["id"]]
+    assert client.post(f"{path}/{original['id']}", headers=headers).status_code == 422
+    contact.last_name = "Autre"
+    db.commit()
+    stale = client.post(f"{path}/{newer['id']}", headers=headers)
+    assert stale.status_code == 422 and stale.json()["error"]["code"] == "QUOTE_SIGNATURE_STALE"
+
+
+def test_engineer_with_signing_rights_can_sign_for_billing_without_sending(client: Any, db: Any) -> None:
+    from app.modules.identity.models import Role, RolePermission
+    from tests.test_signatures import _client_org, _quote, _sign
+
+    _, admin = as_role(client, db, "ADMIN")
+    quote = _quote(client, admin, *_client_org(db))
+    engineer = db.scalar(select(Role).where(Role.code == "INGENIEUR"))
+    for code in ("crm:read", "signatures:company"):
+        if code not in engineer.permission_codes:
+            engineer.permissions.append(RolePermission(permission_code=code))
+    db.commit()
+    _, signer = as_role(client, db, "INGENIEUR")
+    assert _sign(client, signer, "quote", quote["id"], "company").status_code == 200
+    path = f"{API}/client-invoices/from-quote/{quote['id']}"
+    assert client.post(path, headers=signer).status_code == 403
+    result = client.post(path, headers=admin)
+    assert result.status_code == 201, result.text
+    assert result.json()["quote_id"] == quote["id"]
+    current = client.get(f"{API}/crm/quotes/{quote['id']}", headers=admin).json()
+    assert current["status"] == "signed" and not current["sent_at"] and not current["accepted_at"]
