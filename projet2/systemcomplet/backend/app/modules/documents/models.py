@@ -168,10 +168,27 @@ class DocumentApprovalStep(UUIDPk, Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow, server_default=func.now())
 
 
+class QuoteDocumentArchive(UUIDPk, Base):
+    """PDF, preuve et vérification figés avant une réédition pour une autre organisation."""
+
+    __tablename__ = "quote_document_archives"
+
+    quote_id: Mapped[uuid.UUID] = fk("quotes.id", nullable=False)
+    file_id: Mapped[uuid.UUID] = fk("stored_files.id", nullable=False, index=False)
+    entity_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    token: Mapped[str] = str_col(64, nullable=False, unique=True)
+    invoice_token: Mapped[str | None] = str_col(64, unique=True)
+    verification: Mapped[dict[str, Any]] = json_col(dict)
+    proof: Mapped[dict[str, Any]] = json_col(dict)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow, server_default=func.now())
+
+
 class Signature(UUIDPk, Base):
     """Signature électronique (OTP) — preuve horodatée liée à l'empreinte exacte du document signé."""
 
     __tablename__ = "signatures"
+
+    archive_id: Mapped[uuid.UUID | None] = fk("quote_document_archives.id", ondelete="RESTRICT", index=False)
 
     version_id: Mapped[uuid.UUID | None] = fk("document_versions.id", ondelete="CASCADE")
     entity_type: Mapped[str] = str_col(
